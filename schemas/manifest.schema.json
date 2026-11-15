@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ia-core.local/schemas/manifest.schema.json",
+  "title": "IA-Core project manifest (ia-core.json)",
+  "type": "object",
+  "required": ["name", "version", "coreVersion", "description"],
+  "properties": {
+    "name": { "type": "string", "minLength": 1 },
+    "version": { "type": "string", "minLength": 1 },
+    "coreVersion": { "const": "0.3.0" },
+    "description": { "type": "string", "minLength": 1 },
+    "commands": {
+      "type": "object",
+      "description": "Exact shell commands of this project. Empty string = not used.",
+      "properties": {
+        "test": { "type": "string" },
+        "lint": { "type": "string" },
+        "typecheck": { "type": "string" },
+        "build": { "type": "string" }
+      },
+      "additionalProperties": { "type": "string" }
+    },
+    "models": {
+      "type": "object",
+      "description": "Model per tier, per adapter. strong = architect; medium = tester, security, reviewer; cheap = designer, implementers. Empty string = inherit the session model.",
+      "properties": {
+        "claude": { "$ref": "#/$defs/tiers" },
+        "codex": { "$ref": "#/$defs/tiers" }
+      },
+      "additionalProperties": false
+    },
+    "api": {
+      "type": "object",
+      "properties": { "openapi": { "type": "string", "description": "OpenAPI file updated by implementers when an HTTP endpoint changes." } },
+      "additionalProperties": false
+    },
+    "git": {
+      "type": "object",
+      "properties": { "commitPerTask": { "type": "boolean", "description": "Let implementers make one Conventional Commit per task on the issue branch." } },
+      "additionalProperties": false
+    },
+    "enforcement": {
+      "type": "object",
+      "description": "How strictly the hooks hold work to the pipeline.",
+      "properties": {
+        "mode": { "enum": ["off", "warn", "block"], "description": "off = no checks; warn = report commits made outside an issue; block = refuse edits, pushes and commits outside an approved issue." },
+        "exempt": { "type": "array", "items": { "type": "string" }, "description": "Project-relative paths that never need an issue. IA-Core's own files are always exempt." }
+      },
+      "additionalProperties": false
+    },
+    "budget": {
+      "type": "object",
+      "properties": { "tokensPerIssue": { "type": "number", "minimum": 0, "description": "Token budget per issue: input + output + cache writes + cache reads. 0 = no budget. A record's `budget:` overrides it." } },
+      "additionalProperties": false
+    },
+    "pricing": {
+      "type": "object",
+      "description": "USD per million tokens, keyed by a fragment of the model name (the longest matching key wins).",
+      "additionalProperties": { "$ref": "#/$defs/price" }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "price": {
+      "type": "object",
+      "required": ["input", "output", "cacheWrite", "cacheRead"],
+      "properties": {
+        "input": { "type": "number", "minimum": 0 },
+        "output": { "type": "number", "minimum": 0 },
+        "cacheWrite": { "type": "number", "minimum": 0 },
+        "cacheRead": { "type": "number", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "tiers": {
+      "type": "object",
+      "properties": {
+        "strong": { "type": "string" },
+        "medium": { "type": "string" },
+        "cheap": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "ia-core",
+  "version": "0.3.0",
+  "type": "module",
+  "description": "Engineering pipeline for AI-assisted implementation: architect, TDD, parallel implementers, security, review, verification — on cheap models with few tokens, measured and enforced per issue",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "bin": { "ia-core": "dist/cli.js" },
+  "files": ["dist/", "templates/project/", "schemas/", "docs/", "CHANGELOG.md"],
+  "keywords": ["claude-code", "codex", "ai-agents", "tdd", "engineering-pipeline", "governance"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/cli.js",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build",
+    "prepublishOnly": "npm test",
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\""
+  },
+  "devDependencies": { "@types/node": "^22.0.0", "typescript": "^5.6.0" }
+}

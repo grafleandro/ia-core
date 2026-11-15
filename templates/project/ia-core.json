@@ -1,0 +1,21 @@
+{
+  "name": "my-project",
+  "version": "0.1.0",
+  "coreVersion": "0.3.0",
+  "description": "Describe this project's intended outcome.",
+  "commands": {
+    "test": "npm test",
+    "lint": "npm run lint",
+    "typecheck": "npm run typecheck",
+    "build": "npm run build"
+  },
+  "models": {
+    "claude": { "strong": "opus", "medium": "sonnet", "cheap": "haiku" },
+    "codex": { "strong": "gpt-6-astra", "medium": "gpt-6.1-sol", "cheap": "gpt-6-luna" }
+  },
+  "api": { "openapi": "openapi.yaml" },
+  "git": { "commitPerTask": false },
+  "enforcement": { "mode": "warn", "exempt": [] },
+  "budget": { "tokensPerIssue": 0 },
+  "pricing": {}
+}

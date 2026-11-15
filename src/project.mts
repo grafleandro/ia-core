@@ -1,0 +1,882 @@
+#!/usr/bin/env node
+/**
+ * IA-Core project runtime — one dependency-free file.
+ * Shipped twice: imported by the Core CLI (dist/project.mjs) and vendored into every project as
+ * `.ia-core/bin/ia-core.mjs`, so Claude Code hooks, git hooks and CI run it without the Core checkout.
+ * It never calls a model: it reads records, transcripts and git, and answers with text and exit codes.
+ */
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const VERSION = '0.3.0';
+export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
+
+// ---------------------------------------------------------------- helpers
+
+export function slash(path: string): string { return path.replaceAll('\\', '/'); }
+export function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === 'object' && !Array.isArray(value); }
+export function readJson<T>(path: string): T { return JSON.parse(readFileSync(path, 'utf8').replace(/^﻿/, '')) as T; }
+function run(cwd: string, args: string[]): { ok: boolean; stdout: string } {
+  const result = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true, maxBuffer: 256 * 1024 * 1024 });
+  return { ok: !result.error && result.status === 0, stdout: (result.stdout ?? '').replace(/\s+$/, '') };
+}
+export function compact(value: number): string {
+  return value < 1000 ? String(Math.round(value)) : value < 1e6 ? `${(value / 1e3).toFixed(1)}k` : `${(value / 1e6).toFixed(2)}M`;
+}
+const percent = (part: number, whole: number): string => whole > 0 ? `${Math.round((part / whole) * 100)}%` : '—';
+
+export function frontmatter(markdown: string): Record<string, string> {
+  const match = markdown.replace(/^﻿/, '').match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  const out: Record<string, string> = {};
+  if (!match) return out;
+  for (const line of match[1].split(/\r?\n/)) {
+    const pair = line.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
+    if (pair) out[pair[1]] = pair[2].replace(/\s+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2');
+  }
+  return out;
+}
+export function markdownSection(markdown: string, heading: string): string {
+  const match = markdown.match(new RegExp(`^## ${heading}\\s*\\r?\\n([\\s\\S]*?)(?=^## |$(?![\\s\\S]))`, 'm'));
+  return match?.[1] ?? '';
+}
+const listLines = (section: string): string[] => section.match(/^\s*-\s+\S.*$/gm) ?? [];
+
+// ---------------------------------------------------------------- project config and records
+
+export type Mode = 'off' | 'warn' | 'block';
+export type Price = { input: number; output: number; cacheWrite: number; cacheRead: number };
+export type ProjectConfig = { enforcement: { mode: Mode; exempt: string[] }; budget: { tokensPerIssue: number }; pricing: Record<string, Price> };
+export const MODES: readonly Mode[] = ['off', 'warn', 'block'];
+
+/** ia-core.json settings this runtime reads; anything missing or malformed falls back to the default. */
+export function projectConfig(root: string): ProjectConfig {
+  const config: ProjectConfig = { enforcement: { mode: 'warn', exempt: [] }, budget: { tokensPerIssue: 0 }, pricing: {} };
+  try {
+    const data = readJson<Record<string, unknown>>(join(root, 'ia-core.json'));
+    if (isRecord(data.enforcement)) {
+      if (MODES.includes(data.enforcement.mode as Mode)) config.enforcement.mode = data.enforcement.mode as Mode;
+      if (Array.isArray(data.enforcement.exempt)) config.enforcement.exempt = data.enforcement.exempt.filter((value): value is string => typeof value === 'string' && value.length > 0).map(slash);
+    }
+    if (isRecord(data.budget) && typeof data.budget.tokensPerIssue === 'number' && data.budget.tokensPerIssue > 0) config.budget.tokensPerIssue = data.budget.tokensPerIssue;
+    if (isRecord(data.pricing)) {
+      const number = (value: unknown): number => typeof value === 'number' && value >= 0 ? value : 0;
+      for (const [model, price] of Object.entries(data.pricing)) if (isRecord(price)) config.pricing[model.toLowerCase()] = { input: number(price.input), output: number(price.output), cacheWrite: number(price.cacheWrite), cacheRead: number(price.cacheRead) };
+    }
+  } catch { /* missing or unreadable ia-core.json: defaults */ }
+  return config;
+}
+
+/** Files IA-Core installs or owns: changing them never needs an issue. */
+const TOOLING = ['.ia-core/', '.claude/', '.codex/', '.agents/', 'ia-core.json', 'README.ia-core.md', 'CLAUDE.md', 'AGENTS.md'];
+/** The enforcement machinery itself: in block mode the coding tool may not edit these without a bypass. */
+const PROTECTED = ['.ia-core/bin/', '.claude/settings.json', 'ia-core.json'];
+const BYPASS_FILE = '.ia-core/bypass.json';
+const under = (path: string, prefixes: string[]): boolean => prefixes.some((prefix) => prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix || path.startsWith(`${prefix}/`));
+/** True when a project-relative path is outside the pipeline's scope (tooling, or listed in enforcement.exempt). */
+export function isExempt(path: string, config: ProjectConfig): boolean { return under(path, TOOLING) || under(path, config.enforcement.exempt); }
+
+export type IssueRecord = { id: string; file: string; markdown: string; meta: Record<string, string> };
+export function issueRecords(root: string): IssueRecord[] {
+  const directory = join(root, '.ia-core', 'issues');
+  if (!existsSync(directory)) return [];
+  return readdirSync(directory).filter((file) => file.endsWith('.md') && !file.endsWith('.design.md')).sort().map((file) => {
+    const markdown = readFileSync(join(directory, file), 'utf8');
+    const meta = frontmatter(markdown);
+    return { id: meta.id ?? basename(file, '.md'), file: join(directory, file), markdown, meta };
+  });
+}
+function issueRecord(root: string, id: string): IssueRecord | null {
+  if (!/^[\w.-]+$/.test(id) || /^\.+$/.test(id)) return null;
+  const file = join(root, '.ia-core', 'issues', `${id}.md`);
+  if (!existsSync(file)) return null;
+  const markdown = readFileSync(file, 'utf8');
+  return { id, file, markdown, meta: frontmatter(markdown) };
+}
+const PENDING = ['draft', 'awaiting-plan-approval'];
+const FINISHED = ['ready-for-human-review', 'done'];
+const STATUSES = [...PENDING, 'in-progress', 'needs-human-decision', ...FINISHED];
+
+function currentBranch(root: string): string | null {
+  const result = run(root, ['symbolic-ref', '--short', '-q', 'HEAD']);
+  return result.ok && result.stdout ? result.stdout : null;
+}
+/** The issue being worked in this checkout: `in-progress` (plan approved) on the current branch; `pending` still waits for the human. */
+export function activeIssue(root: string): { active?: IssueRecord; pending?: IssueRecord } {
+  const branch = currentBranch(root);
+  const here = issueRecords(root).filter((record) => !record.meta.branch || record.meta.branch === 'none' || !branch || record.meta.branch === branch);
+  return { active: here.find((record) => record.meta.status === 'in-progress'), pending: here.find((record) => PENDING.includes(record.meta.status)) };
+}
+
+export type Bypass = { reason: string; by: string; at: string; until: string };
+export function activeBypass(root: string): Bypass | null {
+  try {
+    const bypass = readJson<Bypass>(join(root, BYPASS_FILE));
+    if (typeof bypass.reason === 'string' && bypass.reason && Date.parse(bypass.until) > Date.now()) return bypass;
+  } catch { /* no bypass */ }
+  return null;
+}
+
+// ---------------------------------------------------------------- usage: tokens per issue, from Claude Code transcripts
+
+export type Tokens = { input: number; output: number; cacheWrite: number; cacheRead: number };
+export type UsageRow = Tokens & { v: number; at: string; key: string; run: string; agent: string; model: string; session: string; calls: number; unknown: number };
+const zero = (): Tokens => ({ input: 0, output: 0, cacheWrite: 0, cacheRead: 0 });
+export const totalTokens = (tokens: Tokens): number => tokens.input + tokens.output + tokens.cacheWrite + tokens.cacheRead;
+function add(target: Tokens, source: Tokens): void { target.input += source.input; target.output += source.output; target.cacheWrite += source.cacheWrite; target.cacheRead += source.cacheRead; }
+
+const RUN_REF = /\.ia-core[\\/]+runs[\\/]+([A-Za-z0-9][\w.-]*)[\\/]+(\d\d-[\w.-]+?)\.md/;
+const ISSUE_REF = /\.ia-core[\\/]+(?:issues[\\/]+([A-Za-z0-9][\w.-]*?)(?:\.design)?\.md|runs[\\/]+([A-Za-z0-9][\w.-]*)[\\/])/g;
+type Call = { tokens: Tokens | null; model: string; issue: string | null };
+
+function callTokens(message: Record<string, unknown>): Tokens | null {
+  const usage = message.usage;
+  if (!isRecord(usage)) return null;
+  const fields = [usage.input_tokens, usage.output_tokens, usage.cache_creation_input_tokens, usage.cache_read_input_tokens];
+  // A call whose usage was not recorded is unknown, never zero.
+  if (fields.every((value) => typeof value !== 'number')) return null;
+  const [input, output, cacheWrite, cacheRead] = fields.map((value) => typeof value === 'number' && Number.isFinite(value) ? value : 0);
+  return { input, output, cacheWrite, cacheRead };
+}
+
+/**
+ * Reads a Claude Code transcript (JSON Lines) into one entry per model call.
+ * Claude Code writes one line per content block and repeats the call's usage on each, so calls are keyed by message id.
+ * `run` is the first `.ia-core/runs/<ID>/<file>.md` the transcript mentions — the run file the orchestrator handed to a subagent.
+ * With `isIssue` (main session), each call is attributed to the issue its tool calls last referenced; ids that are not issues are ignored.
+ */
+export function readTranscript(path: string, isIssue?: (id: string) => boolean): { calls: Call[]; run: { id: string; file: string } | null } {
+  const followIssue = Boolean(isIssue);
+  const calls = new Map<string, Call>();
+  let runRef: { id: string; file: string } | null = null;
+  let issue: string | null = null;
+  let anonymous = 0;
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!isRecord(entry)) continue;
+    if (!runRef) { const match = line.match(RUN_REF); if (match) runRef = { id: match[1], file: match[2] }; }
+    const message = entry.message;
+    if (entry.type !== 'assistant' || !isRecord(message)) continue;
+    if (followIssue && entry.isSidechain === true) continue;
+    const model = typeof message.model === 'string' ? message.model : '';
+    if (model === '<synthetic>') continue;
+    if (followIssue && Array.isArray(message.content)) {
+      for (const block of message.content) {
+        if (!isRecord(block) || block.type !== 'tool_use') continue;
+        const last = [...JSON.stringify(block.input ?? '').matchAll(ISSUE_REF)].map((match) => match[1] ?? match[2]).filter((id) => isIssue?.(id)).at(-1);
+        if (last) issue = last;
+      }
+    }
+    const id = typeof message.id === 'string' && message.id ? message.id : `anonymous-${anonymous++}`;
+    const tokens = callTokens(message);
+    const known = calls.get(id);
+    if (!known) calls.set(id, { tokens, model, issue });
+    else {
+      known.issue = issue;
+      if (tokens) known.tokens = known.tokens ? { input: Math.max(known.tokens.input, tokens.input), output: Math.max(known.tokens.output, tokens.output), cacheWrite: Math.max(known.tokens.cacheWrite, tokens.cacheWrite), cacheRead: Math.max(known.tokens.cacheRead, tokens.cacheRead) } : tokens;
+    }
+  }
+  return { calls: [...calls.values()], run: runRef };
+}
+
+function usageFile(root: string, id: string): string { return join(root, '.ia-core', 'runs', id, 'usage.jsonl'); }
+/** Usage rows of an issue; the file is append-only (parallel agents finish together), so the last row per key wins. */
+export function readUsage(root: string, id: string): UsageRow[] {
+  const file = usageFile(root, id);
+  if (!existsSync(file)) return [];
+  const rows = new Map<string, UsageRow>();
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try { const row = JSON.parse(line) as UsageRow; if (isRecord(row) && typeof row.key === 'string' && typeof row.run === 'string') rows.set(row.key, row); } catch { /* skip a torn line */ }
+  }
+  return [...rows.values()].sort((a, b) => a.run.localeCompare(b.run) || a.at.localeCompare(b.at));
+}
+function recordCalls(root: string, id: string, calls: Call[], base: { key: string; run: string; agent: string; session: string }): void {
+  if (!issueRecord(root, id)) return;
+  const byModel = new Map<string, { tokens: Tokens; calls: number; unknown: number }>();
+  for (const call of calls) {
+    const entry = byModel.get(call.model) ?? { tokens: zero(), calls: 0, unknown: 0 };
+    entry.calls += 1;
+    if (call.tokens) add(entry.tokens, call.tokens); else entry.unknown += 1;
+    byModel.set(call.model, entry);
+  }
+  const known = new Map(readUsage(root, id).map((row) => [row.key, row]));
+  for (const [model, entry] of byModel) {
+    const row: UsageRow = { v: 1, at: new Date().toISOString(), key: `${base.key}:${model}`, run: base.run, agent: base.agent, model, session: base.session, ...entry.tokens, calls: entry.calls, unknown: entry.unknown };
+    const previous = known.get(row.key);
+    if (previous && totalTokens(previous) === totalTokens(row) && previous.calls === row.calls) continue;
+    mkdirSync(dirname(usageFile(root, id)), { recursive: true });
+    appendFileSync(usageFile(root, id), `${JSON.stringify(row)}\n`, 'utf8');
+  }
+}
+const home = (path: string): string => path.startsWith('~') ? join(homedir(), path.slice(1)) : path;
+
+/** Main session: what the orchestrator itself spent, per issue it worked on. */
+function recordSession(root: string, payload: Record<string, unknown>): void {
+  const file = home(String(payload.transcript_path ?? ''));
+  if (!file || !existsSync(file)) return;
+  const session = String(payload.session_id ?? basename(file, '.jsonl'));
+  const byIssue = new Map<string, Call[]>();
+  const issues = new Map<string, boolean>();
+  const isIssue = (id: string): boolean => { if (!issues.has(id)) issues.set(id, Boolean(issueRecord(root, id))); return issues.get(id) === true; };
+  for (const call of readTranscript(file, isIssue).calls) if (call.issue) byIssue.set(call.issue, [...(byIssue.get(call.issue) ?? []), call]);
+  for (const [id, calls] of byIssue) recordCalls(root, id, calls, { key: `${session}:main`, run: '00-orchestrator', agent: 'orchestrator', session });
+}
+/** Subagent finished: its transcript names the run file it was given, which names the issue and the pipeline step. */
+function recordSubagent(root: string, payload: Record<string, unknown>): void {
+  const file = home(String(payload.agent_transcript_path ?? ''));
+  if (file && existsSync(file)) {
+    const { calls, run: ref } = readTranscript(file);
+    const session = String(payload.session_id ?? '');
+    if (ref) recordCalls(root, ref.id, calls, { key: `${session}:${String(payload.agent_id ?? ref.file)}`, run: ref.file, agent: String(payload.agent_type ?? ''), session });
+  }
+  recordSession(root, payload);
+}
+
+function priceOf(model: string, pricing: Record<string, Price>): Price | null {
+  const name = model.toLowerCase();
+  const key = Object.keys(pricing).filter((candidate) => name.includes(candidate)).sort((a, b) => b.length - a.length)[0];
+  return key ? pricing[key] : null;
+}
+/** USD for a row, or null when its model has no entry in ia-core.json.pricing (USD per million tokens). */
+function rowCost(row: UsageRow, pricing: Record<string, Price>): number | null {
+  if (totalTokens(row) === 0) return 0;
+  const price = priceOf(row.model, pricing);
+  return price ? (row.input * price.input + row.output * price.output + row.cacheWrite * price.cacheWrite + row.cacheRead * price.cacheRead) / 1e6 : null;
+}
+export type IssueUsage = { rows: UsageRow[]; total: Tokens; tokens: number; unknown: number; cost: number | null; costs: Map<string, number | null> };
+export function issueUsage(root: string, id: string, config: ProjectConfig): IssueUsage {
+  const rows = readUsage(root, id);
+  const total = zero();
+  const costs = new Map<string, number | null>();
+  let unknown = 0; let cost: number | null = rows.length && Object.keys(config.pricing).length ? 0 : null;
+  for (const row of rows) {
+    add(total, row); unknown += row.unknown ?? 0;
+    const value = rowCost(row, config.pricing);
+    costs.set(row.key, value);
+    cost = cost === null || value === null ? null : cost + value;
+  }
+  return { rows, total, tokens: totalTokens(total), unknown, cost, costs };
+}
+function issueBudget(record: IssueRecord | null, config: ProjectConfig): number {
+  const own = Number.parseInt(record?.meta.budget ?? '', 10);
+  return own > 0 ? own : config.budget.tokensPerIssue;
+}
+const money = (value: number): string => value.toFixed(value >= 1 || value === 0 ? 2 : 4);
+const usd = (value: number | null): string => value === null ? '—' : `$${money(value)}`;
+
+function setFrontmatter(markdown: string, values: Record<string, string>): string {
+  const match = markdown.match(/^(﻿?---\r?\n)([\s\S]*?)(\r?\n---)/);
+  if (!match) return markdown;
+  const eol = match[1].endsWith('\r\n') ? '\r\n' : '\n';
+  const lines = match[2].split(/\r?\n/);
+  for (const [key, value] of Object.entries(values)) {
+    const index = lines.findIndex((line) => line.startsWith(`${key}:`));
+    if (index >= 0) lines[index] = `${key}: ${value}`; else lines.push(`${key}: ${value}`);
+  }
+  return match[1] + lines.join(eol) + match[3] + markdown.slice(match[0].length);
+}
+function setSection(markdown: string, heading: string, body: string, before: string): string {
+  const eol = markdown.includes('\r\n') ? '\r\n' : '\n';
+  const block = `## ${heading}${eol}${body.split('\n').join(eol)}${eol}${eol}`;
+  const existing = new RegExp(`^## ${heading}[^\\n]*\\n[\\s\\S]*?(?=^## |$(?![\\s\\S]))`, 'm');
+  if (existing.test(markdown)) return markdown.replace(existing, () => block);
+  const anchor = markdown.search(new RegExp(`^## ${before}`, 'm'));
+  return anchor >= 0 ? markdown.slice(0, anchor) + block + markdown.slice(anchor) : `${markdown.replace(/\s*$/, '')}${eol}${eol}${block}`;
+}
+function costSection(usage: IssueUsage, budget: number): string {
+  const lines = [
+    'Gerado por `ia-core usage --write` no handoff — não editar. Tokens por chamada de modelo, somados por etapa.',
+    '',
+    '| Etapa | Modelo | Entrada | Saída | Cache escrita | Cache leitura | Total | USD |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |',
+  ];
+  for (const row of usage.rows) lines.push(`| ${row.run} | ${row.model || '—'} | ${compact(row.input)} | ${compact(row.output)} | ${compact(row.cacheWrite)} | ${compact(row.cacheRead)} | ${compact(totalTokens(row))} | ${usd(usage.costs.get(row.key) ?? null)} |`);
+  lines.push(`| **Total** | | ${compact(usage.total.input)} | ${compact(usage.total.output)} | ${compact(usage.total.cacheWrite)} | ${compact(usage.total.cacheRead)} | **${compact(usage.tokens)}** | ${usd(usage.cost)} |`);
+  if (budget) lines.push('', `Orçamento: ${compact(usage.tokens)} de ${compact(budget)} (${percent(usage.tokens, budget)}).`);
+  if (usage.unknown) lines.push('', `${usage.unknown} chamada(s) sem uso registrado: o total é um piso.`);
+  return lines.join('\n');
+}
+
+function usageCommand(root: string, options: Options): number {
+  const config = projectConfig(root);
+  const id = options.values.get('issue');
+  if (!id) {
+    const records = issueRecords(root);
+    const rows = records.map((record) => ({ id: record.id, usage: issueUsage(root, record.id, config), budget: issueBudget(record, config) }));
+    if (options.flags.has('json')) { console.log(JSON.stringify({ root: slash(root), issues: rows.map((row) => ({ id: row.id, tokens: row.usage.tokens, ...row.usage.total, unknown: row.usage.unknown, costUsd: row.usage.cost, budget: row.budget || null })) }, null, 2)); return EXIT.ok; }
+    if (!records.length) { console.log(`No issue records in ${slash(join(root, '.ia-core', 'issues'))}`); return EXIT.ok; }
+    console.log(`IA-Core usage · ${slash(root)}`);
+    console.log(`${'ID'.padEnd(12)}${'TOTAL'.padEnd(10)}${'INPUT'.padEnd(10)}${'OUTPUT'.padEnd(10)}${'CACHE-W'.padEnd(10)}${'CACHE-R'.padEnd(10)}${'USD'.padEnd(10)}BUDGET`);
+    for (const row of rows) {
+      const measured = row.usage.rows.length > 0;
+      const cell = (value: number): string => (measured ? compact(value) : '—').padEnd(10);
+      console.log(`${row.id.padEnd(12)}${cell(row.usage.tokens)}${cell(row.usage.total.input)}${cell(row.usage.total.output)}${cell(row.usage.total.cacheWrite)}${cell(row.usage.total.cacheRead)}${usd(row.usage.cost).padEnd(10)}${row.budget && measured ? percent(row.usage.tokens, row.budget) : '—'}`);
+    }
+    return EXIT.ok;
+  }
+
+  const record = issueRecord(root, id);
+  if (!record) { console.error(`No issue record for ${id} in ${slash(join(root, '.ia-core', 'issues'))}`); return EXIT.error; }
+  const usage = issueUsage(root, id, config);
+  const budget = issueBudget(record, config);
+  const over = budget > 0 && usage.tokens >= budget;
+  if (options.flags.has('write') && usage.rows.length) {
+    // Handoff is single-threaded: compact the append-only ledger to one row per key.
+    writeFileSync(usageFile(root, id), usage.rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
+    const values: Record<string, string> = { tokens: String(usage.tokens) };
+    if (usage.cost !== null) values.cost = money(usage.cost);
+    writeFileSync(record.file, setSection(setFrontmatter(record.markdown, values), 'Custo', costSection(usage, budget), 'Limitações e handoff'), 'utf8');
+  }
+  if (options.flags.has('json')) console.log(JSON.stringify({ id, tokens: usage.tokens, ...usage.total, unknown: usage.unknown, costUsd: usage.cost, budget: budget || null, overBudget: over, rows: usage.rows }, null, 2));
+  else if (!usage.rows.length) console.log(`IA-Core usage ${id}: not measured (no usage recorded — the Claude Code hooks write it; other tools are not measured yet).`);
+  else {
+    const parts = [`IA-Core usage ${id}: ${compact(usage.tokens)} tokens`, `in ${compact(usage.total.input)} · out ${compact(usage.total.output)} · cache-w ${compact(usage.total.cacheWrite)} · cache-r ${compact(usage.total.cacheRead)}`];
+    if (usage.cost !== null) parts.push(usd(usage.cost));
+    if (budget) parts.push(`budget ${percent(usage.tokens, budget)} of ${compact(budget)}${over ? ' — OVER BUDGET' : usage.tokens >= budget * 0.8 ? ' — above 80%' : ''}`);
+    if (usage.unknown) parts.push(`${usage.unknown} call(s) unmeasured (total is a floor)`);
+    console.log(parts.join(' · '));
+  }
+  return over ? EXIT.overBudget : EXIT.ok;
+}
+
+// ---------------------------------------------------------------- summary
+
+type SummaryRow = { id: string; status: string; phase: string; tasks: string; remediation: string; steps: string; last: string; tokens: string; updated: string; title: string };
+function summaryRows(root: string, config: ProjectConfig): SummaryRow[] {
+  return issueRecords(root).map((record) => {
+    const { meta, markdown } = record;
+    const plan = markdownSection(markdown, 'Plano');
+    const done = (plan.match(/^\s*-\s+\[[xX]\]/gm) ?? []).length;
+    const total = (plan.match(/^\s*-\s+\[[ xX]\]/gm) ?? []).length;
+    // Histórico lines: `- YYYY-MM-DD · <step> · <agent> (<model>) · <result> · <run file>`
+    const history = listLines(markdownSection(markdown, 'Histórico'));
+    const lastParts = (history.at(-1) ?? '').replace(/^\s*-\s+/, '').split(/\s+·\s+/);
+    const last = lastParts.length >= 3 ? `${lastParts[1]} ${lastParts[2].replace(/\s*\(.*\)\s*$/, '')}` : '—';
+    const usage = issueUsage(root, record.id, config);
+    // The ledger is fresher than the record's snapshot; the snapshot covers projects that do not version .ia-core/runs/.
+    const tokens = usage.rows.length ? compact(usage.tokens) : /^\d+$/.test(meta.tokens ?? '') ? compact(Number(meta.tokens)) : '—';
+    return { id: record.id, status: meta.status ?? '—', phase: meta.phase ?? '—', tasks: total ? `${done}/${total}` : '—', remediation: meta.remediation ?? '0', steps: history.length ? String(history.length) : '—', last, tokens, updated: meta.updated ?? '—', title: meta.title ?? '—' };
+  });
+}
+export function summarizeIssues(directories: string[], json = false): number {
+  const roots = (directories.length ? directories : ['.']).map((directory) => resolve(directory));
+  const missing = roots.find((root) => !existsSync(join(root, '.ia-core', 'issues')));
+  if (missing) { console.error(`No issues directory at ${join(missing, '.ia-core', 'issues')}. Run "init" first.`); return EXIT.error; }
+  const projects = roots.map((root) => ({ root, rows: summaryRows(root, projectConfig(root)) }));
+  if (json) { console.log(JSON.stringify({ projects: projects.map((project) => ({ root: slash(project.root), issues: project.rows })) }, null, 2)); return EXIT.ok; }
+
+  const clip = (value: string, size: number) => value.length > size ? `${value.slice(0, size - 1)}…` : value;
+  const line = (r: SummaryRow) => `${clip(r.id, 11).padEnd(12)}${clip(r.status, 25).padEnd(26)}${clip(r.phase, 15).padEnd(16)}${r.tasks.padEnd(8)}${r.remediation.padEnd(5)}${r.steps.padEnd(7)}${clip(r.last, 19).padEnd(20)}${r.tokens.padEnd(9)}${r.updated.padEnd(12)}${r.title}`;
+  for (const project of projects) {
+    const directory = slash(join(project.root, '.ia-core', 'issues'));
+    if (!project.rows.length) { console.log(`No issue records in ${directory}`); continue; }
+    console.log(`IA-Core issues · ${directory}`);
+    console.log(line({ id: 'ID', status: 'STATUS', phase: 'PHASE', tasks: 'TASKS', remediation: 'REM', steps: 'STEPS', last: 'LAST', tokens: 'TOKENS', updated: 'UPDATED', title: 'TITLE' }));
+    for (const row of project.rows) console.log(line(row));
+  }
+  if (projects.length > 1) {
+    console.log(`IA-Core projects · ${projects.length}`);
+    console.log(`${'PROJECT'.padEnd(28)}${'ISSUES'.padEnd(8)}${'OPEN'.padEnd(6)}${'REVIEW'.padEnd(8)}${'DECISION'.padEnd(10)}${'DONE'.padEnd(6)}${'REM'.padEnd(5)}TOKENS`);
+    for (const project of projects) {
+      const count = (...statuses: string[]) => String(project.rows.filter((row) => statuses.includes(row.status)).length);
+      const records = issueRecords(project.root);
+      const config = projectConfig(project.root);
+      const tokens = records.reduce((sum, record) => sum + issueUsage(project.root, record.id, config).tokens, 0);
+      const remediation = project.rows.reduce((sum, row) => sum + (Number.parseInt(row.remediation, 10) || 0), 0);
+      console.log(`${clip(basename(project.root), 27).padEnd(28)}${String(project.rows.length).padEnd(8)}${count(...PENDING, 'in-progress').padEnd(6)}${count('ready-for-human-review').padEnd(8)}${count('needs-human-decision').padEnd(10)}${count('done').padEnd(6)}${String(remediation).padEnd(5)}${tokens ? compact(tokens) : '—'}`);
+    }
+  }
+  return EXIT.ok;
+}
+
+// ---------------------------------------------------------------- verify: the mechanical part of the Definition of Done
+
+/** Bookkeeping a script can check, so no reviewer spends tokens on it. Only finished records are held to the full list. */
+export function recordProblems(root: string, record: IssueRecord): string[] {
+  const problems: string[] = [];
+  const { meta, markdown } = record;
+  for (const key of ['id', 'title', 'status', 'phase', 'updated']) if (!meta[key]) problems.push(`frontmatter: ${key} is missing`);
+  if (meta.status && !STATUSES.includes(meta.status)) problems.push(`frontmatter: unknown status "${meta.status}"`);
+  if (!FINISHED.includes(meta.status)) return problems;
+
+  const tasks = listLines(markdownSection(markdown, 'Plano')).filter((line) => /^\s*-\s+\[[ xX]\]/.test(line));
+  if (!tasks.length) problems.push('Plano: no tasks');
+  for (const task of tasks) if (/^\s*-\s+\[ \]/.test(task)) problems.push(`Plano: task not done — ${task.replace(/^\s*-\s+\[ \]\s*/, '').slice(0, 60)}`);
+  const criteria = listLines(markdownSection(markdown, 'Critérios de aceite'));
+  if (!criteria.length) problems.push('Critérios de aceite: none');
+  for (const criterion of criteria) {
+    const label = criterion.replace(/^\s*-\s+(\[[ xX]\]\s*)?/, '').slice(0, 60);
+    if (/^\s*-\s+\[ \]/.test(criterion)) problems.push(`Critérios de aceite: not met — ${label}`);
+    else if (!/→\s*\S/.test(criterion)) problems.push(`Critérios de aceite: no evidence (→ test or manual step) — ${label}`);
+  }
+  if (!listLines(markdownSection(markdown, 'Verificação')).length) problems.push('Verificação: no command result recorded');
+  for (const finding of listLines(markdownSection(markdown, 'Achados'))) {
+    if (/^\s*-\s+\[ \]/.test(finding) && /(cr[ií]tic|critical|\balta\b|\bhigh\b|blocking|bloque)/i.test(finding)) problems.push(`Achados: blocking finding still open — ${finding.replace(/^\s*-\s+\[ \]\s*/, '').slice(0, 60)}`);
+  }
+  const history = listLines(markdownSection(markdown, 'Histórico'));
+  if (!history.length) problems.push('Histórico: no agent call recorded');
+  const runsIgnored = run(root, ['check-ignore', '-q', `.ia-core/runs/${record.id}/run.md`]).ok;
+  if (!runsIgnored) for (const entry of history) {
+    const file = entry.match(/runs\/[\w.-]+\/[\w.-]+\.md/)?.[0];
+    if (file && !existsSync(join(root, '.ia-core', file))) problems.push(`Histórico: run file missing — ${file}`);
+  }
+  if (!markdownSection(markdown, 'Limitações e handoff').trim()) problems.push('Limitações e handoff: empty');
+  return problems;
+}
+
+type Commit = { hash: string; time: number; body: string; files: Array<{ path: string; added: number }> };
+/** Non-merge commits with their message and per-file added lines, paths relative to the project root. */
+function commits(root: string, selector: string[]): Commit[] | null {
+  const log = run(root, ['log', '--no-merges', '-M', '--numstat', '--relative', '--format=%x1e%H%x1f%ct%x1f%B%x1f', ...selector]);
+  if (!log.ok) return null;
+  return log.stdout.split('\x1e').filter((chunk) => chunk.trim()).map((chunk) => {
+    const [hash, time, body, stat = ''] = chunk.split('\x1f');
+    const files = stat.split('\n').map((line) => line.split('\t')).filter((cells) => cells.length === 3 && cells[2]).map(([added, , path]) => ({ path: slash(renamedTo(path)), added: Number.parseInt(added, 10) || 0 }));
+    return { hash: hash.trim(), time: Number(time), body, files };
+  });
+}
+/** numstat prints a rename as `old => new` or `dir/{old => new}/file`; the new path is the one that exists afterwards. */
+function renamedTo(path: string): string {
+  if (!path.includes(' => ')) return path;
+  return path.includes('{') ? path.replace(/\{[^{}]* => ([^{}]*)\}/, '$1').replace(/\/{2,}/g, '/') : path.split(' => ')[1];
+}
+const trailer = (body: string, key: string): string | null => body.match(new RegExp(`^${key}:[ \\t]*(.+)$`, 'mi'))?.[1].trim() ?? null;
+const AI_AUTHOR = /^co-authored-by:.*\b(claude|anthropic|codex|openai|copilot|cursor|gemini|devin|aider)\b/im;
+type CommitClass = 'pipeline' | 'bypass' | 'aiOutside' | 'other';
+function classify(commit: Commit): CommitClass {
+  if (trailer(commit.body, 'IA-Core-Issue')) return 'pipeline';
+  if (trailer(commit.body, 'IA-Core-Bypass')) return 'bypass';
+  return AI_AUTHOR.test(commit.body) ? 'aiOutside' : 'other';
+}
+
+function defaultRange(root: string): string | null {
+  for (const base of ['origin/HEAD', 'origin/main', 'origin/master', 'main', 'master']) {
+    const resolved = run(root, ['rev-parse', '--verify', '-q', `${base}^{commit}`]);
+    if (resolved.ok && resolved.stdout !== run(root, ['rev-parse', 'HEAD']).stdout) return `${base}..HEAD`;
+  }
+  return null;
+}
+function verifyCommand(root: string, options: Options): number {
+  const config = projectConfig(root);
+  const id = options.values.get('issue');
+  if (id) {
+    const record = issueRecord(root, id);
+    if (!record) { console.error(`No issue record for ${id}`); return EXIT.error; }
+    const problems = recordProblems(root, record);
+    if (!problems.length) { console.log(`IA-Core verify ${id}: record ok (${record.meta.status})`); return EXIT.ok; }
+    console.log(`IA-Core verify ${id}: ${problems.length} problem(s)\n- ${problems.join('\n- ')}`);
+    return EXIT.error;
+  }
+
+  const range = options.values.get('range') ?? defaultRange(root);
+  if (!range) { console.error('IA-Core verify: no base branch found (origin/main, main, …). Pass --range <base>..HEAD or --issue <ID>.'); return EXIT.usage; }
+  const list = commits(root, [range]);
+  if (!list) { console.error(`IA-Core verify: git log ${range} failed (not a repository, or unknown revision).`); return EXIT.error; }
+  const violations: string[] = []; const bypasses: string[] = []; const issues = new Set<string>();
+  let checked = 0;
+  for (const commit of list) {
+    if (!commit.files.some((file) => !isExempt(file.path, config))) continue;
+    checked += 1;
+    const subject = `${commit.hash.slice(0, 8)} ${commit.body.split('\n')[0].slice(0, 60)}`;
+    const issue = trailer(commit.body, 'IA-Core-Issue');
+    const bypass = trailer(commit.body, 'IA-Core-Bypass');
+    if (issue) {
+      const record = issueRecord(root, issue);
+      if (!record) violations.push(`${subject} — IA-Core-Issue: ${issue} has no record in .ia-core/issues/`);
+      else if (PENDING.includes(record.meta.status)) violations.push(`${subject} — ${issue}: plan not approved (status ${record.meta.status})`);
+      else issues.add(issue);
+    } else if (bypass) bypasses.push(`${subject} — ${bypass}`);
+    else violations.push(`${subject} — no IA-Core-Issue trailer (change made outside the pipeline)`);
+  }
+  for (const issue of issues) {
+    const record = issueRecord(root, issue);
+    if (record) for (const problem of recordProblems(root, record)) violations.push(`${issue} record — ${problem}`);
+  }
+  const strict = options.flags.has('strict') || config.enforcement.mode === 'block';
+  console.log(`IA-Core verify ${range}: ${checked} commit(s) with product changes · ${issues.size} issue(s) · ${bypasses.length} bypass(es) · ${violations.length} violation(s)`);
+  for (const line of bypasses) console.log(`  bypass: ${line}`);
+  for (const line of violations) console.log(`  violation: ${line}`);
+  if (violations.length && !strict) console.log('  enforcement.mode is not "block": reporting only (use --strict to fail).');
+  return violations.length && strict ? EXIT.error : EXIT.ok;
+}
+
+// ---------------------------------------------------------------- metrics
+
+type ClassStats = { commits: number; added: number; matured: number; survived: number };
+export type Metrics = {
+  root: string;
+  issues: { total: number; byStatus: Record<string, number>; finished: number; firstPass: number; remediationCycles: number };
+  tokens: { total: number; measuredIssues: number; perIssue: number[]; byRole: Record<string, number>; costUsd: number | null };
+  git: { available: boolean; maturedCommits: number; classes: Record<CommitClass, ClassStats> };
+};
+const emptyClasses = (): Record<CommitClass, ClassStats> => ({ pipeline: { commits: 0, added: 0, matured: 0, survived: 0 }, bypass: { commits: 0, added: 0, matured: 0, survived: 0 }, aiOutside: { commits: 0, added: 0, matured: 0, survived: 0 }, other: { commits: 0, added: 0, matured: 0, survived: 0 } });
+
+/** Lines a commit added that are still attributed to it `windowDays` later (git blame at the last descendant inside the window). */
+function survival(root: string, commit: Commit, files: Array<{ path: string; added: number }>, windowDays: number): { added: number; survived: number } {
+  const cutoff = new Date((commit.time + windowDays * 86400) * 1000).toISOString().replace(/\.\d+Z$/, 'Z');
+  const later = run(root, ['rev-list', '-1', `--before=${cutoff}`, '--ancestry-path', `${commit.hash}..HEAD`]).stdout.trim();
+  const added = files.reduce((sum, file) => sum + file.added, 0);
+  if (!later) return { added, survived: added };
+  const gone = new Set<string>(); const moved = new Map<string, string>();
+  for (const line of run(root, ['diff', '--name-status', '-M', '--diff-filter=RD', '--relative', commit.hash, later]).stdout.split('\n')) {
+    const cells = line.split('\t');
+    if (cells[0] === 'D' && cells[1]) gone.add(slash(cells[1]));
+    else if (cells[0]?.startsWith('R') && cells[2]) moved.set(slash(cells[1]), slash(cells[2]));
+  }
+  let counted = 0; let survived = 0;
+  for (const file of files) {
+    if (gone.has(file.path)) { counted += file.added; continue; }
+    const blame = run(root, ['blame', '-l', '-s', '--root', later, '--', moved.get(file.path) ?? file.path]);
+    if (!blame.ok) continue; // cannot follow this file: leave it out of both sides rather than guess
+    counted += file.added;
+    survived += Math.min(file.added, blame.stdout.split('\n').filter((line) => line.startsWith(commit.hash)).length);
+  }
+  return { added: counted, survived };
+}
+
+export function projectMetrics(root: string, sinceDays: number, windowDays: number, maxCommits: number): Metrics {
+  const config = projectConfig(root);
+  const records = issueRecords(root);
+  const byStatus: Record<string, number> = {};
+  for (const record of records) byStatus[record.meta.status ?? 'unknown'] = (byStatus[record.meta.status ?? 'unknown'] ?? 0) + 1;
+  const cycles = (record: IssueRecord): number => Number.parseInt(record.meta.remediation ?? '0', 10) || 0;
+  const finished = records.filter((record) => FINISHED.includes(record.meta.status));
+  const tokens: Metrics['tokens'] = { total: 0, measuredIssues: 0, perIssue: [], byRole: {}, costUsd: 0 };
+  for (const record of records) {
+    const usage = issueUsage(root, record.id, config);
+    if (!usage.rows.length) continue;
+    tokens.total += usage.tokens; tokens.measuredIssues += 1; tokens.perIssue.push(usage.tokens);
+    tokens.costUsd = tokens.costUsd === null || usage.cost === null ? null : tokens.costUsd + usage.cost;
+    for (const row of usage.rows) { const role = row.run.match(/^\d\d-([a-z]+)/)?.[1] ?? 'other'; tokens.byRole[role] = (tokens.byRole[role] ?? 0) + totalTokens(row); }
+  }
+  if (!tokens.measuredIssues) tokens.costUsd = null;
+
+  const classes = emptyClasses();
+  const now = Math.floor(Date.now() / 1000);
+  const list = commits(root, [`--since=${new Date((now - sinceDays * 86400) * 1000).toISOString().replace(/\.\d+Z$/, 'Z')}`, 'HEAD']);
+  let maturedCommits = 0;
+  for (const commit of list ?? []) {
+    const files = commit.files.filter((file) => !isExempt(file.path, config) && file.added > 0);
+    if (!files.length) continue;
+    const stats = classes[classify(commit)];
+    stats.commits += 1; stats.added += files.reduce((sum, file) => sum + file.added, 0);
+    if (commit.time <= now - windowDays * 86400 && maturedCommits < maxCommits) {
+      maturedCommits += 1;
+      const result = survival(root, commit, files, windowDays);
+      stats.matured += result.added; stats.survived += result.survived;
+    }
+  }
+  return {
+    root: slash(root),
+    issues: { total: records.length, byStatus, finished: finished.length, firstPass: finished.filter((record) => cycles(record) === 0).length, remediationCycles: records.reduce((sum, record) => sum + cycles(record), 0) },
+    tokens,
+    git: { available: list !== null, maturedCommits, classes },
+  };
+}
+function mergeMetrics(all: Metrics[]): Metrics {
+  const total: Metrics = { root: `${all.length} projects`, issues: { total: 0, byStatus: {}, finished: 0, firstPass: 0, remediationCycles: 0 }, tokens: { total: 0, measuredIssues: 0, perIssue: [], byRole: {}, costUsd: 0 }, git: { available: false, maturedCommits: 0, classes: emptyClasses() } };
+  for (const metrics of all) {
+    total.issues.total += metrics.issues.total; total.issues.finished += metrics.issues.finished; total.issues.firstPass += metrics.issues.firstPass; total.issues.remediationCycles += metrics.issues.remediationCycles;
+    for (const [status, count] of Object.entries(metrics.issues.byStatus)) total.issues.byStatus[status] = (total.issues.byStatus[status] ?? 0) + count;
+    total.tokens.total += metrics.tokens.total; total.tokens.measuredIssues += metrics.tokens.measuredIssues; total.tokens.perIssue.push(...metrics.tokens.perIssue);
+    total.tokens.costUsd = total.tokens.costUsd === null || (metrics.tokens.measuredIssues > 0 && metrics.tokens.costUsd === null) ? null : total.tokens.costUsd + (metrics.tokens.costUsd ?? 0);
+    for (const [role, value] of Object.entries(metrics.tokens.byRole)) total.tokens.byRole[role] = (total.tokens.byRole[role] ?? 0) + value;
+    total.git.available ||= metrics.git.available; total.git.maturedCommits += metrics.git.maturedCommits;
+    for (const name of Object.keys(total.git.classes) as CommitClass[]) for (const field of ['commits', 'added', 'matured', 'survived'] as const) total.git.classes[name][field] += metrics.git.classes[name][field];
+  }
+  if (!total.tokens.measuredIssues) total.tokens.costUsd = null;
+  return total;
+}
+function printMetrics(metrics: Metrics, sinceDays: number, windowDays: number): void {
+  const { issues, tokens, git } = metrics;
+  const label = (text: string): string => text.padEnd(14);
+  console.log(`IA-Core metrics · ${metrics.root} · last ${sinceDays}d`);
+  console.log(`${label('Issues')}${issues.total} total · ${issues.finished} finished · first-pass ${percent(issues.firstPass, issues.finished)} (${issues.firstPass}/${issues.finished}) · ${issues.remediationCycles} remediation cycle(s) · ${issues.byStatus['needs-human-decision'] ?? 0} needs-human-decision`);
+  if (issues.total) console.log(`${label('')}${Object.entries(issues.byStatus).map(([status, count]) => `${status} ${count}`).join(' · ')}`);
+  if (!tokens.measuredIssues) console.log(`${label('Tokens')}not measured`);
+  else {
+    const sorted = [...tokens.perIssue].sort((a, b) => a - b);
+    const median = sorted.length % 2 ? sorted[(sorted.length - 1) / 2] : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+    console.log(`${label('Tokens')}${compact(tokens.total)} in ${tokens.measuredIssues} measured issue(s) · median ${compact(median)}/issue${tokens.costUsd !== null ? ` · ${usd(tokens.costUsd)}` : ''}`);
+    console.log(`${label('')}${Object.entries(tokens.byRole).sort((a, b) => b[1] - a[1]).map(([role, value]) => `${role} ${percent(value, tokens.total)}`).join(' · ')}`);
+  }
+  if (!git.available) { console.log(`${label('Commits')}no git history`); return; }
+  const names: Array<[CommitClass, string]> = [['pipeline', 'pipeline'], ['bypass', 'bypass'], ['aiOutside', 'AI outside pipeline'], ['other', 'other']];
+  const allCommits = names.reduce((sum, [name]) => sum + git.classes[name].commits, 0);
+  const allAdded = names.reduce((sum, [name]) => sum + git.classes[name].added, 0);
+  console.log(`${label('Commits')}${names.map(([name, text]) => `${text} ${git.classes[name].commits} (${percent(git.classes[name].commits, allCommits)})`).join(' · ')}`);
+  console.log(`${label('Lines added')}${names.map(([name, text]) => `${text} ${compact(git.classes[name].added)} (${percent(git.classes[name].added, allAdded)})`).join(' · ')}`);
+  const turnover = (stats: ClassStats): number | null => stats.matured > 0 ? 1 - stats.survived / stats.matured : null;
+  const outside: ClassStats = { commits: 0, added: 0, matured: git.classes.bypass.matured + git.classes.aiOutside.matured + git.classes.other.matured, survived: git.classes.bypass.survived + git.classes.aiOutside.survived + git.classes.other.survived };
+  const show = (text: string, stats: ClassStats): string => { const value = turnover(stats); return value === null ? `${text} —` : `${text} ${(value * 100).toFixed(1)}% (${compact(stats.matured - stats.survived)} of ${compact(stats.matured)} lines)`; };
+  const inside = turnover(git.classes.pipeline); const out = turnover(outside);
+  const ratio = inside !== null && out !== null && out > 0 ? ` · ratio ${(inside / out).toFixed(2)}x` : '';
+  console.log(`${label(`Turnover ${windowDays}d`)}${show('pipeline', git.classes.pipeline)} · ${show('outside', outside)}${ratio}${git.maturedCommits ? ` · ${git.maturedCommits} commit(s) older than ${windowDays}d` : ` · no commit older than ${windowDays}d yet`}`);
+}
+function metricsCommand(directories: string[], options: Options): number {
+  const number = (name: string, fallback: number): number => { const value = Number.parseInt(options.values.get(name) ?? '', 10); return value > 0 ? value : fallback; };
+  const sinceDays = number('since', 90); const windowDays = number('window', 30); const maxCommits = number('max-commits', 200);
+  const roots = (directories.length ? directories : ['.']).map((directory) => resolve(directory));
+  const missing = roots.find((root) => !existsSync(join(root, '.ia-core')));
+  if (missing) { console.error(`IA-Core is not installed in ${missing}.`); return EXIT.error; }
+  const all = roots.map((root) => projectMetrics(root, sinceDays, windowDays, maxCommits));
+  if (options.flags.has('json')) { console.log(JSON.stringify({ sinceDays, windowDays, projects: all }, null, 2)); return EXIT.ok; }
+  for (const metrics of all) printMetrics(metrics, sinceDays, windowDays);
+  if (all.length > 1) printMetrics(mergeMetrics(all), sinceDays, windowDays);
+  return EXIT.ok;
+}
+
+// ---------------------------------------------------------------- enforcement: Claude Code hook, git commit-msg hook, bypass
+
+const SEGMENT = /&&|\|\||[;|\n]/;
+/** Why a shell command is refused in block mode, or null. Matches whole command segments, not text inside quotes of another command. */
+export function shellDenial(command: string): string | null {
+  for (const raw of command.split(SEGMENT)) {
+    const segment = raw.trim().replace(/^(?:[A-Za-z_]\w*=\S*\s+)*/, '');
+    if (/(?:ia-core(?:\.mjs)?|cli\.js)["']?\s+bypass\b/.test(segment)) return 'a bypass is a human decision: the human runs it in their own terminal';
+    const git = segment.match(/^git\s+(?:-[cC]\s+\S+\s+)*(\S+)(.*)$/);
+    if (!git) continue;
+    const [, verb, rest] = git;
+    if (verb === 'push') return 'git push is the human\'s step (review, then push)';
+    if (verb === 'reset' && /--hard\b/.test(rest)) return 'git reset --hard discards work';
+    if (verb === 'clean' && /(^|\s)-[a-zA-Z]*f/.test(rest)) return 'git clean -f deletes untracked work';
+    if (verb === 'branch' && /(^|\s)-D\b/.test(rest)) return 'git branch -D deletes a branch';
+    if ((verb === 'checkout' || verb === 'restore') && /(^|\s)\.(\s|$)/.test(rest)) return `git ${verb} . discards work`;
+  }
+  return null;
+}
+const EDIT_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
+function deny(reason: string): number { process.stderr.write(`IA-Core: ${reason}\n`); return 2; }
+
+function preToolUse(root: string, payload: Record<string, unknown>): number {
+  const config = projectConfig(root);
+  if (config.enforcement.mode !== 'block') return 0;
+  const input = isRecord(payload.tool_input) ? payload.tool_input : {};
+  if (payload.tool_name === 'Bash' || payload.tool_name === 'PowerShell') {
+    const reason = shellDenial(String(input.command ?? ''));
+    if (!reason) return 0;
+    return reason.startsWith('a bypass') || !activeBypass(root) ? deny(`blocked — ${reason}.`) : 0;
+  }
+  if (!EDIT_TOOLS.includes(String(payload.tool_name))) return 0;
+  const file = input.file_path ?? input.notebook_path;
+  if (typeof file !== 'string' || !file) return 0;
+  const path = slash(relative(root, resolve(root, file)));
+  if (path.startsWith('..') || isAbsolute(path)) return 0; // outside the project: temporary material, other checkouts
+  if (path === BYPASS_FILE) return deny('blocked — a bypass is a human decision: the human runs `node .ia-core/bin/ia-core.mjs bypass "<reason>"` in their own terminal.');
+  const bypass = activeBypass(root);
+  if (under(path, PROTECTED)) return bypass ? 0 : deny(`blocked — ${path} belongs to the IA-Core enforcement setup. The human changes it, or opens a bypass.`);
+  if (isExempt(path, config) || bypass) return 0;
+  const { active, pending } = activeIssue(root);
+  if (active) return 0;
+  if (pending) return deny(`blocked — ${pending.id} is ${pending.meta.status}: the human has not approved the plan. Show the plan and wait; only .ia-core/ may be written until then.`);
+  return deny(`blocked — no issue in progress on this branch, so ${path} may not be edited. Start one with the ia-core-issue skill (after a human decision on a stopped issue, record it and set status: in-progress). For a change the human wants outside the pipeline, they run \`node .ia-core/bin/ia-core.mjs bypass "<reason>"\` in their own terminal.`);
+}
+
+const GIT_HOOK_MARK = '# ia-core commit-msg hook';
+export type GitHookStatus = 'installed' | 'current' | 'foreign' | 'hooks-path' | 'no-git';
+/** Installs the commit-msg hook in this clone's .git/hooks. Never overwrites someone else's hook, never touches git config. */
+export function installGitHook(root: string, dryRun = false): { status: GitHookStatus; file?: string } {
+  const top = run(root, ['rev-parse', '--show-toplevel']);
+  if (!top.ok) return { status: 'no-git' };
+  const hooksPath = run(root, ['config', '--get', 'core.hooksPath']).stdout.trim();
+  const directory = resolve(root, run(root, ['rev-parse', '--git-path', 'hooks']).stdout.trim());
+  const file = join(directory, 'commit-msg');
+  const inRepository = slash(relative(realpath(top.stdout.trim()), join(realpath(root), '.ia-core', 'bin', 'ia-core.mjs')));
+  const runtime = inRepository.startsWith('..') || isAbsolute(inRepository) ? '.ia-core/bin/ia-core.mjs' : inRepository;
+  const script = `#!/bin/sh\n${GIT_HOOK_MARK} — adds the IA-Core-Issue trailer and applies ia-core.json enforcement.\n# Reinstall with: node .ia-core/bin/ia-core.mjs hooks\nroot="$(git rev-parse --show-toplevel)" || exit 0\n[ -f "$root/${runtime}" ] || exit 0\nexec node "$root/${runtime}" commit-msg "$1"\n`;
+  if (existsSync(file)) {
+    const existing = readFileSync(file, 'utf8');
+    if (!existing.includes(GIT_HOOK_MARK)) return { status: hooksPath ? 'hooks-path' : 'foreign', file };
+    if (existing === script) return { status: 'current', file };
+  } else if (hooksPath) return { status: 'hooks-path', file };
+  if (dryRun) return { status: 'installed', file };
+  mkdirSync(directory, { recursive: true });
+  writeFileSync(file, script, { encoding: 'utf8', mode: 0o755 });
+  try { chmodSync(file, 0o755); } catch { /* Windows: git runs hooks regardless */ }
+  return { status: 'installed', file };
+}
+function realpath(path: string): string { try { return realpathSync(path); } catch { return path; } }
+function gitHookInstalled(root: string): boolean | null {
+  const top = run(root, ['rev-parse', '--show-toplevel']);
+  if (!top.ok) return null;
+  const file = join(resolve(root, run(root, ['rev-parse', '--git-path', 'hooks']).stdout.trim()), 'commit-msg');
+  return existsSync(file) && readFileSync(file, 'utf8').includes('ia-core.mjs');
+}
+function hooksCommand(root: string): number {
+  const result = installGitHook(root);
+  const chain = 'add this line to it: node .ia-core/bin/ia-core.mjs commit-msg "$1"';
+  switch (result.status) {
+    case 'installed': console.log(`IA-Core: commit-msg hook installed at ${slash(result.file ?? '')}`); return EXIT.ok;
+    case 'current': console.log('IA-Core: commit-msg hook already installed.'); return EXIT.ok;
+    case 'no-git': console.log('IA-Core: not a git repository — no commit hook to install.'); return EXIT.ok;
+    case 'foreign': console.log(`IA-Core: ${slash(result.file ?? '')} is another tool's hook — ${chain}`); return EXIT.error;
+    case 'hooks-path': console.log(`IA-Core: this repository uses core.hooksPath (${slash(result.file ?? '')}) — create that file or ${chain}`); return EXIT.error;
+  }
+}
+
+/** git commit-msg hook: attributes the commit to its issue (trailer) and applies ia-core.json enforcement. */
+function commitMsgCommand(root: string, file: string | undefined): number {
+  const config = projectConfig(root);
+  if (config.enforcement.mode === 'off' || !file || !existsSync(file)) return 0;
+  const gitDir = run(root, ['rev-parse', '--git-dir']);
+  if (!gitDir.ok || existsSync(join(resolve(root, gitDir.stdout.trim()), 'MERGE_HEAD'))) return 0;
+  const staged = run(root, ['diff', '--cached', '--name-only', '--no-renames', '--relative']).stdout.split('\n').map((line) => slash(line.trim())).filter(Boolean);
+  if (!staged.some((path) => !isExempt(path, config))) return 0;
+
+  const message = readFileSync(file, 'utf8');
+  const stagedRecords = staged.map((path) => path.match(/^\.ia-core\/issues\/([\w.-]+?)\.md$/)?.[1]).filter((id): id is string => Boolean(id) && !id!.endsWith('.design'));
+  const branchIssue = currentBranch(root)?.match(/^issue\/(.+)$/)?.[1];
+  const id = trailer(message, 'IA-Core-Issue') ?? (branchIssue && issueRecord(root, branchIssue) ? branchIssue : null) ?? (stagedRecords.length === 1 ? stagedRecords[0] : null);
+  const record = id ? issueRecord(root, id) : null;
+  const addTrailer = (text: string): void => { run(root, ['interpret-trailers', '--in-place', '--if-exists', 'addIfDifferent', '--trailer', text, file]); };
+  let problem: string;
+  if (id && record && !PENDING.includes(record.meta.status)) { addTrailer(`IA-Core-Issue: ${id}`); return 0; }
+  else if (id && record) problem = `${id} is ${record.meta.status}: the plan has not been approved`;
+  else if (id) problem = `issue ${id} has no record in .ia-core/issues/`;
+  else problem = 'this commit changes product files and belongs to no issue (expected branch issue/<ID>, a staged issue record, or an IA-Core-Issue trailer)';
+
+  const bypass = activeBypass(root);
+  if (bypass) { if (!trailer(message, 'IA-Core-Bypass')) addTrailer(`IA-Core-Bypass: ${bypass.reason} (${bypass.by})`); return 0; }
+  if (config.enforcement.mode === 'block') {
+    process.stderr.write(`IA-Core: commit refused — ${problem}.\nRun the change through an issue, or open a bypass: node .ia-core/bin/ia-core.mjs bypass "<reason>"\n`);
+    return 1;
+  }
+  process.stderr.write(`IA-Core: warning — ${problem}. The commit is not attributed to the pipeline.\n`);
+  return 0;
+}
+
+function bypassCommand(root: string, options: Options): number {
+  const file = join(root, BYPASS_FILE);
+  if (options.flags.has('off')) {
+    if (existsSync(file)) writeFileSync(file, '{}\n', 'utf8');
+    console.log('IA-Core: bypass closed.');
+    return EXIT.ok;
+  }
+  const reason = options.positional.join(' ').trim();
+  if (!reason) {
+    const bypass = activeBypass(root);
+    console.log(bypass ? `IA-Core: bypass active until ${bypass.until} — ${bypass.reason} (${bypass.by})` : 'IA-Core: no active bypass. Open one with: bypass "<reason>" [--hours N]   Close with: bypass --off');
+    return EXIT.ok;
+  }
+  // A bypass is the human's explicit decision. Coding tools export these variables to the commands they run.
+  if (process.env.CLAUDECODE || process.env.CODEX_SANDBOX || process.env.CODEX_THREAD_ID) {
+    console.error('IA-Core: a bypass must be opened by the human, in their own terminal — not through the coding tool.');
+    return EXIT.error;
+  }
+  if (!existsSync(join(root, '.ia-core'))) { console.error(`IA-Core is not installed in ${root}.`); return EXIT.error; }
+  const hours = Number.parseFloat(options.values.get('hours') ?? '') || 2;
+  const by = run(root, ['var', 'GIT_AUTHOR_IDENT']).stdout.match(/^(.*?)\s*</)?.[1] || process.env.USER || process.env.USERNAME || 'unknown';
+  const until = new Date(Date.now() + Math.min(hours, 24) * 3600 * 1000).toISOString();
+  writeFileSync(file, `${JSON.stringify({ reason, by, at: new Date().toISOString(), until }, null, 2)}\n`, 'utf8');
+  console.log(`IA-Core: bypass open until ${until} — ${reason} (${by}). Commits made meanwhile carry an IA-Core-Bypass trailer. Close with: bypass --off`);
+  return EXIT.ok;
+}
+
+/** SessionStart: prints only what the session must know. Silence costs no tokens. */
+function sessionStart(root: string): void {
+  const lines: string[] = [];
+  const bypass = activeBypass(root);
+  if (bypass) lines.push(`IA-Core: bypass active until ${bypass.until} (${bypass.reason}) — edits outside an issue are allowed and commits carry an IA-Core-Bypass trailer.`);
+  const { active, pending } = activeIssue(root);
+  if (active) lines.push(`IA-Core: issue ${active.id} is in progress (phase ${active.meta.phase ?? '?'}) on this branch. Resume it from .ia-core/issues/${active.id}.md before starting anything else.`);
+  else if (pending) lines.push(`IA-Core: issue ${pending.id} is ${pending.meta.status} — the human has not approved its plan yet.`);
+  if (projectConfig(root).enforcement.mode !== 'off' && gitHookInstalled(root) === false) lines.push('IA-Core: the git commit hook is not installed in this clone. Tell the human to run: node .ia-core/bin/ia-core.mjs hooks');
+  if (lines.length) console.log(lines.join('\n'));
+}
+
+/** Entry point for every Claude Code hook. Fails open: a broken hook must never block a session; CI `verify` is the backstop. */
+function hookCommand(root: string): number {
+  let payload: unknown;
+  try { payload = JSON.parse(readFileSync(0, 'utf8')); } catch { return 0; }
+  if (!isRecord(payload)) return 0;
+  try {
+    switch (payload.hook_event_name) {
+      case 'PreToolUse': return preToolUse(root, payload);
+      case 'SubagentStop': recordSubagent(root, payload); return 0;
+      case 'Stop': {
+        // Scan the main transcript only while an issue is open or was closed today.
+        const now = new Date();
+        const today = [now.toISOString().slice(0, 10), new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)];
+        if (issueRecords(root).some((record) => !FINISHED.includes(record.meta.status) || today.includes(record.meta.updated))) recordSession(root, payload);
+        return 0;
+      }
+      case 'SessionStart': sessionStart(root); return 0;
+    }
+  } catch { /* fail open */ }
+  return 0;
+}
+
+// ---------------------------------------------------------------- command line
+
+type Options = { positional: string[]; flags: Set<string>; values: Map<string, string> };
+const FLAGS = ['write', 'json', 'strict', 'off'];
+function parse(rest: string[]): Options {
+  const options: Options = { positional: [], flags: new Set(), values: new Map() };
+  for (let index = 0; index < rest.length; index += 1) {
+    const argument = rest[index];
+    if (!argument.startsWith('--')) { options.positional.push(argument); continue; }
+    const name = argument.slice(2);
+    if (FLAGS.includes(name)) { options.flags.add(name); continue; }
+    const value = rest[index + 1];
+    if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for --${name}`);
+    options.values.set(name, value); index += 1;
+  }
+  return options;
+}
+
+export const PROJECT_HELP = `  summary [dir ...] [--json]      Issue table per project (tasks, remediation, steps, tokens); several dirs add a team rollup
+  usage [dir] [--issue ID] [--write] [--json]
+                                  Tokens per issue and per pipeline step. --write stamps the record. Exit 5 = over budget
+  metrics [dir ...] [--since 90] [--window 30] [--json]
+                                  First-pass rate, remediation, tokens by role, pipeline share of commits, code turnover
+  verify [dir] [--issue ID | --range A..B] [--strict]
+                                  Record checks for one issue, or commit attribution for a range (CI). Exit 1 = violations
+  hooks [dir]                     Install the git commit-msg hook in this clone
+  bypass "<reason>" [--hours N] | --off [--dir path]
+                                  Human only: allow work outside an issue for a while; commits get an IA-Core-Bypass trailer`;
+
+/** Runs a project command; undefined = not a project command. `home` is the project root when the vendored copy is running. */
+export function runProject(command: string | undefined, rest: string[], home?: string): number | undefined {
+  const names = ['summary', 'usage', 'metrics', 'verify', 'hooks', 'bypass', 'hook', 'commit-msg'];
+  if (!command || !names.includes(command)) return undefined;
+  const options = parse(rest);
+  const root = (index = 0): string => resolve(options.values.get('dir') ?? (command !== 'bypass' && command !== 'commit-msg' ? options.positional[index] : undefined) ?? home ?? '.');
+  switch (command) {
+    case 'summary': return summarizeIssues(options.positional.length ? options.positional : [home ?? '.'], options.flags.has('json'));
+    case 'usage': return usageCommand(root(), options);
+    case 'metrics': return metricsCommand(options.positional.length ? options.positional : [home ?? '.'], options);
+    case 'verify': return verifyCommand(root(), options);
+    case 'hooks': return hooksCommand(root());
+    case 'bypass': return bypassCommand(root(), options);
+    case 'hook': return hookCommand(resolve(home || process.env.CLAUDE_PROJECT_DIR || '.'));
+    case 'commit-msg': return commitMsgCommand(root(), options.positional[0]);
+  }
+  return undefined;
+}
+
+const self = fileURLToPath(import.meta.url);
+const sameFile = (a: string, b: string): boolean => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+if (process.argv[1] && sameFile(realpath(resolve(process.argv[1])), realpath(self))) {
+  // Running as the vendored copy: <project>/.ia-core/bin/ia-core.mjs
+  const vendored = basename(dirname(self)) === 'bin' && basename(dirname(dirname(self))) === '.ia-core';
+  const home = vendored ? resolve(dirname(self), '..', '..') : undefined;
+  const [command, ...rest] = process.argv.slice(2);
+  let code: number;
+  try {
+    if (command === 'version') { console.log(VERSION); code = EXIT.ok; }
+    else {
+      const result = runProject(command, rest, home);
+      if (result === undefined) { console.log(`IA-Core project runtime ${VERSION}\n\nUsage: node .ia-core/bin/ia-core.mjs <command>\n${PROJECT_HELP}\n  version`); code = command && command !== '--help' && command !== '-h' ? EXIT.usage : EXIT.ok; }
+      else code = result;
+    }
+  } catch (error) {
+    console.error(`IA-Core ${command}: ${(error as Error).message}`);
+    code = command === 'hook' ? 0 : EXIT.error;
+  }
+  process.exitCode = code;
+}
