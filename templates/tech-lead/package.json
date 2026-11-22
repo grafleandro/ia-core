@@ -1,0 +1,12 @@
+{
+  "name": "ia-core-tech-lead",
+  "version": "0.3.0",
+  "description": "Tech lead companion for IA-Core: installs the ia-core-spec skill (purpose -> neutral spec -> GitHub issue) into Claude Code for this user.",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "bin": { "ia-core-tech-lead": "install.mjs" },
+  "files": ["install.mjs", "ia-core-spec/", "README.md", "LICENSE"],
+  "keywords": ["claude-code", "ia-core", "tech-lead", "spec", "github-issue"],
+  "scripts": { "test": "node --test" }
+}
