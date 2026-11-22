@@ -2,7 +2,7 @@
 
 **Version:** 0.3.0 · **Phase 1:** the pipeline a junior/mid developer runs when they pick up a task · **Phase 2 (started):** what the tech lead needs to govern it — cost per issue, attribution, enforcement, team metrics.
 
-IA-Core installs an engineering pipeline into a project so that a coding tool (Claude Code or Codex) implements issues **fast, with quality and safety, spending as few tokens as possible** — including on cheaper models. The Core itself never calls a model; it ships instructions, specialist agents, one skill and hooks, and keeps one short, git-versioned record per issue.
+IA-Core installs an engineering pipeline into a project so that a coding tool (Claude Code, Codex or Antigravity) implements issues **fast, with quality and safety, spending as few tokens as possible** — including on cheaper models. The Core itself never calls a model; it ships instructions, specialist agents, one skill and hooks, and keeps one short, git-versioned record per issue.
 
 ## The pipeline
 
@@ -18,7 +18,7 @@ Terminal states: `ready-for-human-review` or `needs-human-decision`. The human r
 
 Engineering practices built in: TDD (tests written red before code, green proof per task), Definition of Done checklist, disjoint-file task split for parallel implementers, risk-based blocking (only unmet criteria, failing checks, regressions, critical/high security, scope breaks), OpenAPI kept current when endpoints change, Conventional Commits (optional), short ADR-style decisions in the record.
 
-Model tiers: `ia-core.json.models` maps `strong`/`medium`/`cheap` to a model per tool. The architect runs on `strong` (once, high leverage), tester/security/reviewer on `medium`, designer and implementers on `cheap` — where most tokens go and the work is already bounded by red tests. Defaults: Claude Code `opus` / `sonnet` / `haiku`; Codex `gpt-6-astra` / `gpt-6.1-sol` / `gpt-6-luna`.
+Model tiers: `ia-core.json.models` maps `strong`/`medium`/`cheap` to a model per tool. The architect runs on `strong` (once, high leverage), tester/security/reviewer on `medium`, designer and implementers on `cheap` — where most tokens go and the work is already bounded by red tests. Defaults: Claude Code `opus` / `sonnet` / `haiku`; Codex `gpt-6-astra` / `gpt-6.1-sol` / `gpt-6-luna`; Antigravity `pro` / session model / `flash` (its agents take a tier, not a model id).
 
 Token practices built in: agents get only their inputs, answer in fixed formats with line limits, the skill uses progressive disclosure (`reference/` files load only when needed), quality gates are shell commands (`ia-core.json.commands`) instead of prompt text, and the record is a summary — never pasted agent output. Traceability costs the orchestrator one line per call: each agent saves its own full report to `.ia-core/runs/<ID>/`.
 
@@ -34,7 +34,7 @@ Everything here is done by scripts and hooks, so it costs no tokens.
 | Is quality holding? | `ia-core metrics`: first-pass rate, remediation cycles, tokens by role, pipeline share of commits and lines, and code turnover — lines rewritten or deleted within 30 days, pipeline vs outside. |
 | How is the team doing? | `ia-core summary <dir> <dir> …` and `ia-core metrics <dir> …` roll several projects up; `--json` feeds a dashboard. |
 
-Limits, stated plainly: usage is measured for Claude Code only (Codex issues show as "not measured"); the hooks stop accidents and drift, not someone determined to go around them — CI `verify` is the check that does not depend on a developer's machine; "pipeline share" counts commits attributed to an issue, not "written by AI".
+Limits, stated plainly: usage is measured, and edits are guarded by hooks, for Claude Code only (Codex and Antigravity issues show as "not measured"); the hooks stop accidents and drift, not someone determined to go around them — CI `verify` is the check that does not depend on a developer's machine; "pipeline share" counts commits attributed to an issue, not "written by AI".
 
 ## Quick start
 
@@ -43,7 +43,8 @@ Requirements: Node.js 20+.
 ```sh
 npm install -g ia-core
 ia-core init .                      # in the project — Claude Code (default)
-ia-core init . --adapters all       # + Codex
+ia-core init . --adapters codex,antigravity   # the tools you name
+ia-core init . --adapters all       # Claude Code + Codex + Antigravity
 ```
 
 Then edit `ia-core.json` (`commands`, `api.openapi`, `git.commitPerTask`), make sure `.ia-core/` is **not** in `.gitignore`, commit, open your coding tool and run `/ia-core-issue <ID or request>`.
@@ -82,7 +83,7 @@ The last four also run inside a project without the CLI installed: `node .ia-cor
 | Path | Owner | Purpose |
 | --- | --- | --- |
 | `CLAUDE.md` / `AGENTS.md` | IA-Core | Points the tool at the skill |
-| `.claude/agents/ia-*.md` (or `.codex/agents/*.toml`) | IA-Core | Six specialists: architect, tester, designer, implementer, security, reviewer |
+| `.claude/agents/ia-*.md` (or `.codex/agents/*.toml`, `.agents/agents/ia-*.md`) | IA-Core | Six specialists: architect, tester, designer, implementer, security, reviewer |
 | `.claude/skills/ia-core-issue/` (or `.agents/skills/…`) | IA-Core | The pipeline + `reference/issue-record.md` + `reference/definition-of-done.md` |
 | `ia-core.json` | project | Commands, model tiers, OpenAPI path, git policy |
 | `.ia-core/issues/<ID>.md` | project (versioned) | The record: request, decisions, plan, criteria → evidence, verification, findings, history of agent calls, handoff |

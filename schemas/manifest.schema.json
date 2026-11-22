@@ -25,7 +25,8 @@
       "description": "Model per tier, per adapter. strong = architect; medium = tester, security, reviewer; cheap = designer, implementers. Empty string = inherit the session model.",
       "properties": {
         "claude": { "$ref": "#/$defs/tiers" },
-        "codex": { "$ref": "#/$defs/tiers" }
+        "codex": { "$ref": "#/$defs/tiers" },
+        "antigravity": { "$ref": "#/$defs/tiers" }
       },
       "additionalProperties": false
     },

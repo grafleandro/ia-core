@@ -25,6 +25,7 @@ Done: usage per issue and per pipeline step from Claude Code transcripts (hooks,
 - Compose an epic into issues with record skeletons; reorder and size tasks.
 - Open the PR from the issue branch using the record as PR body; map Achados to review comments.
 - Usage recording for Codex, once its hook input is verified against a real session.
+- Antigravity hooks (`.agents/hooks.json`: edit guard, usage, session resume), once its hook payload and transcript are verified against a real session.
 - `verify`: changed files vs the files listed in the Plano (the last Definition of Done item still checked by a reviewer).
 - A USD budget next to the token budget, for teams that fill `pricing`.
 

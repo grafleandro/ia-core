@@ -65,7 +65,7 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   assert.match(read(project, '.claude', 'agents', 'ia-implementer.md'), /OpenAPI/);
   assert.match(read(project, '.claude', 'agents', 'ia-tester.md'), /Mode: write[\s\S]*Mode: run/);
 
-  assert.deepEqual(manifest.models, { claude: { strong: 'opus', medium: 'sonnet', cheap: 'haiku' }, codex: { strong: 'gpt-6-astra', medium: 'gpt-6.1-sol', cheap: 'gpt-6-luna' } });
+  assert.deepEqual(manifest.models, { claude: { strong: 'opus', medium: 'sonnet', cheap: 'haiku' }, codex: { strong: 'gpt-6-astra', medium: 'gpt-6.1-sol', cheap: 'gpt-6-luna' }, antigravity: { strong: 'pro', medium: '', cheap: 'flash' } });
   assert.match(read(project, '.claude', 'agents', 'ia-architect.md'), /^model: opus$/m);
   assert.match(read(project, '.claude', 'agents', 'ia-reviewer.md'), /^model: sonnet$/m);
   assert.match(read(project, '.claude', 'agents', 'ia-implementer.md'), /^model: haiku$/m);
@@ -89,6 +89,28 @@ test('init installs the pipeline for Claude Code and detects project commands', 
 
   run(['validate', project]);
   assert.match(run(['check', project]), /up to date/);
+}));
+
+test('init --adapters antigravity installs Antigravity custom agents, sharing AGENTS.md and the skill with Codex', () => workspace((project) => {
+  run(['init', project, '--adapters', 'antigravity']);
+  assert.ok(!existsSync(join(project, '.claude')) && !existsSync(join(project, '.codex')) && !existsSync(join(project, 'CLAUDE.md')));
+  assert.match(read(project, 'AGENTS.md'), /\.agents\/agents\/ia-\*\.md/);
+  assert.match(read(project, '.agents', 'skills', 'ia-core-issue', 'SKILL.md'), /^name: ia-core-issue$/m);
+  const architect = read(project, '.agents', 'agents', 'ia-architect.md');
+  assert.match(architect, /^---\nname: ia-architect\ndescription: .+\ntools:\n  - view_file\n  - grep_search\n  - find_by_name\n  - list_dir\n  - write_to_file\nsubagent: true\nmainAgent: false\nmodel: pro\n---\n\nYou are/);
+  assert.doesNotMatch(architect, /run_command|replace_file_content/, 'the architect keeps its read-and-report tools');
+  assert.match(read(project, '.agents', 'agents', 'ia-implementer.md'), /  - replace_file_content\n  - multi_replace_file_content\n  - write_to_file\n  - run_command\nsubagent: true\nmainAgent: false\nmodel: flash\n/);
+  assert.match(read(project, '.agents', 'agents', 'ia-reviewer.md'), /^model: inherit$/m, 'empty tier → the session model');
+  for (const name of AGENTS) assert.doesNotMatch(read(project, '.agents', 'agents', `${name}.md`), /\{\{|^tools: /m);
+  assert.deepEqual(readJson(project, '.ia-core', 'managed-files.json').adapters, ['antigravity']);
+  assert.match(run(['check', project, '--no-update']), /up to date/);
+
+  // Adding Codex later reuses AGENTS.md and the skill, and only adds its own agents.
+  run(['update', project, '--adapters', 'codex']);
+  const managed = readJson(project, '.ia-core', 'managed-files.json');
+  assert.deepEqual(managed.adapters, ['antigravity', 'codex']);
+  assert.equal(managed.files.length, 1 + 1 + 3 + AGENTS.length * 2, 'runtime, AGENTS.md, skill files, agents of both tools');
+  assert.match(run(['init', join(project, '..', 'all-adapters'), '--adapters', 'all']), /adapters: claude, codex, antigravity/);
 }));
 
 test('init --adapters codex installs Codex custom agents with tiered models, creating the directory', () => workspace((project) => {

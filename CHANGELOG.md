@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 — 2026-11-22
+
+### Added
+- Antigravity adapter: `init`/`update --adapters antigravity` (also part of `all`). It installs `AGENTS.md`, the skill in `.agents/skills/ia-core-issue/` and the six specialists as custom agents in `.agents/agents/ia-*.md` (subagent only, tools mapped to Antigravity's names). Run the pipeline with `/ia-core-issue <ID or request>`.
+- `ia-core.json.models.antigravity`: Antigravity agents take a tier, not a model id — defaults `pro` (strong), session model (medium), `flash` (cheap).
+
+### Changed
+- `AGENTS.md` names the custom agents of both Codex and Antigravity. Codex projects receive the new text on their next `check`.
+
+### Not included
+- Hooks for Antigravity: no edit guard, no usage recording, no session-resume line. As with Codex, its issues report "not measured" and enforcement rests on the git `commit-msg` hook and `verify` in CI.
+
 ## 0.3.0 — 2026-11-14
 
 Governance: what a tech lead needs to run the pipeline with a team. Nothing here spends tokens — it is hooks, git and commands.

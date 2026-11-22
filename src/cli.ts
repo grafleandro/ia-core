@@ -6,7 +6,7 @@ function help(): void {
   console.log(`IA Engineering Core ${RUNTIME_VERSION}
 
 Usage:
-  ia-core init [directory] [--adapters claude,codex|all]
+  ia-core init [directory] [--adapters claude,codex,antigravity|all]
                                  Install IA-Core in an existing project (git optional)
   ia-core update <directory> [--adapters ...]
                                  Refresh IA-Core-owned files; add adapters. Backs up changed files.

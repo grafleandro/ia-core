@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { EXIT, MODES, VERSION, installGitHook, isRecord, projectConfig, readJson, slash } from './project.mjs';
 
 export const RUNTIME_VERSION = VERSION;
-export const ADAPTERS = ['claude', 'codex'] as const;
+export const ADAPTERS = ['claude', 'codex', 'antigravity'] as const;
 export type Adapter = typeof ADAPTERS[number];
 export { EXIT };
 
@@ -25,11 +25,24 @@ export type Models = Record<Adapter, Record<Tier, string>>;
 /**
  * Claude Code aliases resolve to the current model of each family. Codex slugs follow the official model page
  * (gpt-6 family, 2026-11): astra = strongest, sol = balanced, luna = most efficient for high-volume bounded work.
+ * Antigravity custom agents take a tier, not a model id: `pro`, `flash` or `inherit` (official subagents page, 2026-11).
  * Empty = inherit the session model.
  */
 export const DEFAULT_MODELS: Models = {
   claude: { strong: 'opus', medium: 'sonnet', cheap: 'haiku' },
   codex: { strong: 'gpt-6-astra', medium: 'gpt-6.1-sol', cheap: 'gpt-6-luna' },
+  antigravity: { strong: 'pro', medium: '', cheap: 'flash' },
+};
+/** Where each tool reads the project's instructions, custom agents and skills. Codex and Antigravity share AGENTS.md and `.agents/skills`. */
+const LAYOUT: Record<Adapter, { instructions: string; agent: (name: string) => string; skills: string }> = {
+  claude: { instructions: 'CLAUDE.md', agent: (name) => join('.claude', 'agents', `${name}.md`), skills: join('.claude', 'skills') },
+  codex: { instructions: 'AGENTS.md', agent: (name) => join('.codex', 'agents', `${name.replaceAll('-', '_')}.toml`), skills: join('.agents', 'skills') },
+  antigravity: { instructions: 'AGENTS.md', agent: (name) => join('.agents', 'agents', `${name}.md`), skills: join('.agents', 'skills') },
+};
+/** Claude Code tool names in the agent templates → Antigravity's (hooks page, "Supported tools"). A misspelled name hangs the subagent, so an unmapped one is an error. */
+const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
+  Read: ['view_file'], Grep: ['grep_search'], Glob: ['find_by_name', 'list_dir'],
+  Edit: ['replace_file_content', 'multi_replace_file_content'], Write: ['write_to_file'], Bash: ['run_command'],
 };
 
 type ManagedFile = { source: string; target: string; adapter: Adapter };
@@ -74,13 +87,10 @@ export function managedTemplates(adapters: Adapter[]): ManagedFile[] {
   const push = (file: ManagedFile) => { if (!files.some((existing) => existing.target === slash(file.target))) files.push({ ...file, target: slash(file.target) }); };
   if (adapters.length) push({ ...VENDORED_RUNTIME, adapter: adapters[0] });
   for (const adapter of adapters) {
-    if (adapter === 'claude') push({ source: join(TEMPLATES, 'CLAUDE.md'), target: 'CLAUDE.md', adapter });
-    else push({ source: join(TEMPLATES, 'AGENTS.md'), target: 'AGENTS.md', adapter });
-    for (const name of AGENT_NAMES) {
-      const target = adapter === 'claude' ? join('.claude', 'agents', `${name}.md`) : join('.codex', 'agents', `${name.replaceAll('-', '_')}.toml`);
-      push({ source: join(TEMPLATES, '.claude', 'agents', `${name}.md`), target, adapter });
-    }
-    const skillRoot = adapter === 'claude' ? join('.claude', 'skills', 'ia-core-issue') : join('.agents', 'skills', 'ia-core-issue');
+    const layout = LAYOUT[adapter];
+    push({ source: join(TEMPLATES, layout.instructions), target: layout.instructions, adapter });
+    for (const name of AGENT_NAMES) push({ source: join(TEMPLATES, '.claude', 'agents', `${name}.md`), target: layout.agent(name), adapter });
+    const skillRoot = join(layout.skills, 'ia-core-issue');
     for (const file of SKILL_FILES) push({ source: join(TEMPLATES, '.claude', 'skills', 'ia-core-issue', file), target: join(skillRoot, file), adapter });
   }
   return files;
@@ -113,12 +123,21 @@ function agentContent(core: string, adapter: Adapter, name: string, models: Mode
   if (adapter === 'claude') return source.replace(/^model:\s*\{\{\w+\}\}\s*$/m, `model: ${model || 'inherit'}`);
   const description = match[1].match(/^description:\s*(.*)$/m)?.[1]?.trim() ?? `IA-Core ${name} role`;
   const body = match[2].trim();
+  if (adapter === 'antigravity') {
+    // Antigravity custom agent: Markdown with frontmatter; subagent only, never offered as the main agent.
+    const tools = (match[1].match(/^tools:\s*(.*)$/m)?.[1] ?? '').split(',').map((tool) => tool.trim()).filter(Boolean).flatMap((tool) => {
+      if (!ANTIGRAVITY_TOOLS[tool]) throw new Error(`Agent template ${name}: no Antigravity tool for "${tool}"`);
+      return ANTIGRAVITY_TOOLS[tool];
+    });
+    const lines = ['---', `name: ${name}`, `description: ${JSON.stringify(description)}`, 'tools:', ...tools.map((tool) => `  - ${tool}`), 'subagent: true', 'mainAgent: false', `model: ${model || 'inherit'}`, '---', '', body, ''];
+    return lines.join('\n');
+  }
   // Codex custom agent: required name/description/developer_instructions; optional model (omitted → inherits the session model).
   return `name = ${JSON.stringify(name.replaceAll('-', '_'))}\ndescription = ${JSON.stringify(description)}\n${model ? `model = ${JSON.stringify(model)}\n` : ''}developer_instructions = ${JSON.stringify(body)}\n`;
 }
 
 function renderManaged(core: string, file: ManagedFile, models: Models): string {
-  if (file.target.includes('/agents/')) return agentContent(core, file.adapter, basename(file.source, '.md'), models);
+  if (slash(file.source).includes('/.claude/agents/')) return agentContent(core, file.adapter, basename(file.source, '.md'), models);
   const path = join(core, file.source);
   if (!existsSync(path)) throw new Error(`IA-Core template is missing: ${path}`);
   return readFileSync(path, 'utf8');

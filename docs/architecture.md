@@ -11,7 +11,7 @@ Let a developer hand an issue to a coding tool and get back working, tested, rev
 3. **Narrow inputs, fixed outputs.** Each agent receives only what its step needs and answers in a fixed format with a line limit. The orchestrator summarizes; it never forwards transcripts.
 4. **Progressive disclosure.** The skill is ~600 words; record format and Definition of Done live in `reference/` and are read only when the step needs them.
 5. **Risk-based blocking.** Only unmet criteria, failing required checks, regressions, critical/high security findings, weakened tests and scope breaks block. Everything else is a limitation, recorded and moved on.
-6. **Tool-neutral core.** Prompts are Markdown; adapters only translate file locations and frontmatter for Claude Code and Codex.
+6. **Tool-neutral core.** Prompts are Markdown; adapters only translate file locations and frontmatter for Claude Code, Codex and Antigravity.
 7. **Measured and enforced by scripts.** Cost, attribution and the rules of the pipeline are recorded and checked by hooks and commands, never by asking a model to remember. A value that was not recorded is unknown, never zero.
 
 ## Pipeline
@@ -48,11 +48,12 @@ Remediation: blockers go back to the affected implementer; only the agent that r
 
 ## Model tiers
 
-Agent templates declare `model: {{strong|medium|cheap}}`; the CLI resolves the placeholder from `ia-core.json.models[adapter][tier]` when rendering (`init`, `update`, `check`). Empty value → `inherit` (Claude Code) or no `model` line (Codex inherits the session model).
+Agent templates declare `model: {{strong|medium|cheap}}`; the CLI resolves the placeholder from `ia-core.json.models[adapter][tier]` when rendering (`init`, `update`, `check`). Empty value → `inherit` (Claude Code, Antigravity) or no `model` line (Codex inherits the session model).
 
 | Adapter | strong | medium | cheap | Source |
 | --- | --- | --- | --- | --- |
 | Claude Code | `opus` | `sonnet` | `haiku` | aliases resolve to the current model of each family |
+| Antigravity | `pro` | *(session model)* | `flash` | custom agents accept only `inherit`, `flash` or `pro` (official subagents page, 2026-11) |
 | Codex | `gpt-6-astra` | `gpt-6.1-sol` | `gpt-6-luna` | official Codex model page, 2026-11: Astra "sustained reasoning", Sol "near-Astra at lower cost", Luna "high-volume tasks when you know what a good result looks like" |
 
 | Tier | Agents | Rationale |
@@ -79,7 +80,7 @@ One file, `src/project.mts`, holds everything a project needs at run time. It is
 | Team view | `summary` and `metrics` accept several project directories and add a rollup; `--json` for dashboards | — |
 | Resume | `SessionStart` hook prints one line when an issue is in progress or awaits approval on this branch, when a bypass is open, or when the clone lacks the git hook; otherwise nothing | — |
 
-Hooks fail open: a hook that cannot read its input or its files lets the action through. They cover the Edit/Write tools and whole shell commands, not files written through the shell. `verify` in CI is the control that does not depend on a developer's machine. Usage is recorded for Claude Code; the Codex adapter has no usage hook yet, so its issues report "not measured".
+Hooks fail open: a hook that cannot read its input or its files lets the action through. They cover the Edit/Write tools and whole shell commands, not files written through the shell. `verify` in CI is the control that does not depend on a developer's machine. Usage is recorded for Claude Code; the Codex and Antigravity adapters have no hooks yet, so their issues report "not measured" and nothing guards their edits before the commit.
 
 ## Distribution and updates
 
@@ -107,6 +108,7 @@ The CLI has no runtime dependencies and never calls a model, tracker or remote.
 | --- | --- | --- | --- |
 | Claude Code | `CLAUDE.md` | `.claude/agents/*.md` | `.claude/skills/ia-core-issue/` |
 | Codex | `AGENTS.md` | `.codex/agents/*.toml` (`name`, `description`, `model`, `developer_instructions`) | `.agents/skills/ia-core-issue/` |
+| Antigravity | `AGENTS.md` | `.agents/agents/*.md` (`name`, `description`, `tools`, `subagent: true`, `mainAgent: false`, `model`) | `.agents/skills/ia-core-issue/` |
 
 OpenCode was dropped in 0.2.0 to keep the adapter surface to the two tools in use; the adapter pattern (`managedTemplates` + `agentContent`) is where another tool would plug in.
 
@@ -114,4 +116,4 @@ Adapters change where files go and their frontmatter, never the gate, the loop l
 
 ## Out of scope in 0.3.0
 
-Model calls, tracker integration, PR creation, usage recording for Codex, per-developer identity or ranking (metrics are per project on purpose), a USD budget, checking changed files against the Plano. The rest of Phase 2 — epic composition and PR creation — builds on the record format; see the roadmap.
+Model calls, tracker integration, PR creation, usage recording and hooks for Codex and Antigravity, per-developer identity or ranking (metrics are per project on purpose), a USD budget, checking changed files against the Plano. The rest of Phase 2 — epic composition and PR creation — builds on the record format; see the roadmap.

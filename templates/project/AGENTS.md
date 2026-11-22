@@ -11,4 +11,4 @@ This project runs the IA-Core issue pipeline. For any issue ID or engineering re
 
 The record `.ia-core/issues/<ID>.md` is the single source of truth for an issue and is versioned in git; read it first when resuming and keep it short. The human approves the plan once, right after the architect, then reviews the final handoff and runs the app. Never commit, push, open a PR or deploy unless `ia-core.json` says so.
 
-Specialist roles are installed as Codex custom agents in `.codex/agents/*.toml`. Use them only through Codex's subagent mechanism and never claim a delegation that did not run. Pass each one only what it needs.
+Specialist roles are installed as custom agents: Codex in `.codex/agents/*.toml`, Antigravity in `.agents/agents/ia-*.md`. Use them only through the tool's subagent mechanism and never claim a delegation that did not run. Pass each one only what it needs.
