@@ -85,11 +85,17 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   assert.match(output, /Claude Code hooks installed in \.claude\/settings\.json/);
   const hooks = readJson(project, '.claude', 'settings.json').hooks;
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreToolUse', 'SubagentStop', 'Stop']);
-  assert.deepEqual(hooks.PreToolUse, [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell', hooks: [{ type: 'command', command: 'node', args: ['${CLAUDE_PROJECT_DIR}/.ia-core/bin/ia-core.mjs', 'hook'] }] }]);
+  assert.deepEqual(hooks.PreToolUse, [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell', hooks: [{ type: 'command', command: 'node', args: ['-e', "const f=process.argv[1];if(!require('fs').existsSync(f))process.exit(0);import(require('url').pathToFileURL(f).href)", '${CLAUDE_PROJECT_DIR}/.ia-core/bin/ia-core.mjs', 'hook'] }] }]);
   assert.equal(hooks.SubagentStop[0].matcher, '^ia-');
 
   run(['validate', project]);
   assert.match(run(['check', project]), /up to date/);
+
+  // Fail open: on a branch that predates the vendored runtime, the hook must no-op, not crash with MODULE_NOT_FOUND.
+  const guard = hooks.PreToolUse[0].hooks[0].args[1];
+  const missing = spawnSync(process.execPath, ['-e', guard, join(project, 'no', 'ia-core.mjs'), 'hook'], { encoding: 'utf8', input: '{"hook_event_name":"PreToolUse"}' });
+  assert.equal(missing.status, 0, missing.stdout + missing.stderr);
+  assert.equal(missing.stderr.trim(), '', 'no error output when the runtime is absent');
 }));
 
 test('init --adapters antigravity installs Antigravity custom agents, sharing AGENTS.md and the skill with Codex', () => workspace((project) => {

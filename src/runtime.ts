@@ -169,9 +169,13 @@ const CLAUDE_HOOKS: Array<{ event: string; matcher?: string }> = [
   { event: 'Stop' },
 ];
 const VENDORED_PATH = slash(VENDORED_RUNTIME.target);
+// Fail open when the vendored runtime is absent — e.g. a branch that predates it, or a fresh checkout before `update`.
+// `.claude/settings.json` is local and branch-independent, so without this the hook would crash (MODULE_NOT_FOUND) on
+// every event in such a branch. Load the runtime only if the file exists, else exit 0. Mirrors the git commit-msg hook.
+const HOOK_GUARD = "const f=process.argv[1];if(!require('fs').existsSync(f))process.exit(0);import(require('url').pathToFileURL(f).href)";
 // Exec form (command + args): no shell in between, so the same entry works on Windows, macOS and Linux.
 function hookEntry(matcher?: string): Record<string, unknown> {
-  return { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: 'node', args: [`\${CLAUDE_PROJECT_DIR}/${VENDORED_PATH}`, 'hook'] }] };
+  return { ...(matcher ? { matcher } : {}), hooks: [{ type: 'command', command: 'node', args: ['-e', HOOK_GUARD, `\${CLAUDE_PROJECT_DIR}/${VENDORED_PATH}`, 'hook'] }] };
 }
 /**
  * Adds the IA-Core hooks to .claude/settings.json and keeps everything else in the file, including other tools' hooks.

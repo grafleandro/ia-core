@@ -8,6 +8,7 @@
 
 ### Fixed
 - Preflight: agentes abriam `.ia-core/bin/ia-core.mjs` (o runtime do projeto, que nunca teve `check`), concluíam que o comando não existia e travavam o pipeline. Agora o runtime do projeto responde a `check`, `init`, `update` e `validate` com o comando certo — `ia-core <comando> .`, o CLI global no PATH — e exit 2; o `--help` dele diz o mesmo. O passo 1 do preflight no skill nomeia o CLI global.
+- Hook do Claude Code: numa branch que saiu da `main` antes do `.ia-core/bin/ia-core.mjs` existir (arquivo versionado, mas `.claude/settings.json` é local e não muda entre branches), o hook quebrava com `MODULE_NOT_FOUND` a cada evento. Agora o comando do hook é fail-open — carrega o runtime só se o arquivo existir, senão sai 0 em silêncio (mesmo comportamento que o hook do git já tinha). Projetos existentes passam a usar o hook protegido ao rodar `ia-core update`.
 
 ### Notas
 - O layout SQLite do Antigravity é engenharia reversa da comunidade (campos de protobuf sem rótulo): uma leitura que não fecha é descartada, não reportada errada. Um update do Antigravity pode exigir ajuste do leitor — há teste com fixture (`tests/antigravity.test.js`) que fixa o decode.
