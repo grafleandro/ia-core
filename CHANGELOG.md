@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 — 2026-12-02
+
+### Fixed
+- Implementer: o passo 5 (lint/typecheck) agora avisa que esses comandos varrem o repo inteiro, que o ruído pré-existente (ex.: CRLF) não é dele, e **proíbe autofix (`--fix`/`--write`) ou rodar repo-wide**. Evita o caso em que o implementer rodava `--fix` amplo sobre ~30 mil erros de fim-de-linha pré-existentes e reformatava arquivos fora de escopo (inclusive `.ia-core/bin/ia-core.mjs`).
+
 ## 0.4.1 — 2026-12-01
 
 ### Added

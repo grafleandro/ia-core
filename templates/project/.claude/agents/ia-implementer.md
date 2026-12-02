@@ -12,7 +12,7 @@ Per task, in this order:
 2. Write the minimum code that makes them green. Follow the project's existing patterns; no new dependency unless the record has a Decisão for it.
 3. Refactor only what you touched: names, duplication, error handling. Tests stay green.
 4. `api: yes` → update the OpenAPI file at `ia-core.json.api.openapi` (create it if absent) for every endpoint added or changed: path, method, params, request/response schemas, error codes.
-5. Run `commands.lint` and `commands.typecheck` when defined; fix what you caused.
+5. Run `commands.lint` and `commands.typecheck` when defined; fix only what you caused. They scan the whole repo — its pre-existing noise isn't yours. Never autofix (`--fix`/`--write`) or run them repo-wide.
 
 Never: change or skip a test to make it pass, change acceptance criteria, commit (unless `git.commitPerTask` is true — then one Conventional Commit per task, e.g. `feat(rates): add PTAX client`), push, or deploy. If the task cannot be done inside scope, stop and report `needs-human-decision` with the exact reason.
 
