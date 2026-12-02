@@ -5,13 +5,13 @@
  * `.ia-core/bin/ia-core.mjs`, so Claude Code hooks, git hooks and CI run it without the Core checkout.
  * It never calls a model: it reads records, transcripts and git, and answers with text and exit codes.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.4.1';
 export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
 
 // ---------------------------------------------------------------- helpers
@@ -302,6 +302,185 @@ function costSection(usage: IssueUsage, budget: number): string {
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------- Antigravity: context-token accounting (no cost)
+// Antigravity exposes no output tokens or cost — only the context ledger (input side), per generation, in a local
+// SQLite DB per conversation. This reads that ledger dependency-free: SQLite file format + protobuf wire decode.
+// It is accounting of CONTEXT size (System Prompt / Tools / Chat Messages), never money, and is kept apart from the
+// Claude cost ledger. Fields are community-reverse-engineered protobuf; a decode that does not add up is dropped.
+
+type AgSection = { name: string; tokens: number };
+type AgGeneration = { total: number; window: number | null; sections: AgSection[] };
+export type ContextRow = { v: number; at: string; db: string; mtime: string; total: number; window: number | null; system: number; tools: number; messages: number; other: number; models: string[]; gens: number; partial: boolean };
+
+/** Minimal SQLite reader: every row of one table as arrays of column values. Returns [] on an unreadable/foreign file. */
+function sqliteTable(buf: Buffer, table: string): (number | string | Buffer | null)[][] {
+  if (buf.length < 100 || buf.toString('latin1', 0, 16) !== 'SQLite format 3\u0000') return [];
+  const pageSize = (() => { const v = buf.readUInt16BE(16); return v === 1 ? 65536 : v; })();
+  const usable = pageSize - buf[20];
+  const pageAt = (n: number): Buffer => buf.subarray((n - 1) * pageSize, n * pageSize);
+  const varint = (b: Buffer, i: number): [bigint, number] => { let r = 0n; for (let k = 0; k < 9; k += 1) { const x = b[i + k]; if (k === 8) return [(r << 8n) | BigInt(x), i + 9]; r = (r << 7n) | BigInt(x & 0x7f); if (!(x & 0x80)) return [r, i + k + 1]; } return [r, i + 9]; };
+  const assemble = (local: Buffer, payloadLen: number, overflow: number): Buffer => {
+    if (local.length >= payloadLen || overflow === 0) return local.subarray(0, payloadLen);
+    const parts = [local]; let got = local.length; let pg = overflow;
+    while (pg !== 0 && got < payloadLen) { const p = pageAt(pg); const next = p.readUInt32BE(0); const take = Math.min(usable - 4, payloadLen - got); parts.push(p.subarray(4, 4 + take)); got += take; pg = next; }
+    return Buffer.concat(parts).subarray(0, payloadLen);
+  };
+  const decode = (payload: Buffer): (number | string | Buffer | null)[] => {
+    let [hdr, i] = varint(payload, 0); const hdrLen = Number(hdr); const serials: number[] = []; let p = i;
+    while (p < hdrLen) { const [s, np] = varint(payload, p); serials.push(Number(s)); p = np; }
+    const cols: (number | string | Buffer | null)[] = []; let b = hdrLen;
+    for (const s of serials) {
+      if (s === 0 || s === 8) cols.push(s === 0 ? null : 0);
+      else if (s === 9) cols.push(1);
+      else if (s === 1) { cols.push(payload.readInt8(b)); b += 1; }
+      else if (s === 2) { cols.push(payload.readInt16BE(b)); b += 2; }
+      else if (s === 3) { cols.push((payload.readInt8(b) << 16) | payload.readUInt16BE(b + 1)); b += 3; }
+      else if (s === 4) { cols.push(payload.readInt32BE(b)); b += 4; }
+      else if (s === 5) { let v = payload.readUIntBE(b, 6); if (v >= 2 ** 47) v -= 2 ** 48; cols.push(v); b += 6; }
+      else if (s === 6) { cols.push(Number(payload.readBigInt64BE(b))); b += 8; }
+      else if (s === 7) { cols.push(payload.readDoubleBE(b)); b += 8; }
+      else if (s >= 12 && s % 2 === 0) { const n = (s - 12) / 2; cols.push(payload.subarray(b, b + n)); b += n; }
+      else if (s >= 13) { const n = (s - 13) / 2; cols.push(payload.toString('utf8', b, b + n)); b += n; }
+      else cols.push(null);
+    }
+    return cols;
+  };
+  const rows: (number | string | Buffer | null)[][] = [];
+  const walk = (pageNum: number, isPage1: boolean): void => {
+    const page = pageAt(pageNum); if (!page.length) return;
+    const hdr = isPage1 ? 100 : 0; const type = page[hdr]; const nCells = page.readUInt16BE(hdr + 3);
+    const base = hdr + (type === 5 || type === 2 ? 12 : 8);
+    if (type === 5) { for (let c = 0; c < nCells; c += 1) walk(page.readUInt32BE(page.readUInt16BE(base + c * 2)), false); walk(page.readUInt32BE(hdr + 8), false); }
+    else if (type === 13) {
+      for (let c = 0; c < nCells; c += 1) {
+        const ptr = page.readUInt16BE(base + c * 2);
+        const [pl, i] = varint(page, ptr); const payloadLen = Number(pl); const [, i2] = varint(page, i);
+        const maxLocal = usable - 35; let localLen = payloadLen; let overflow = 0;
+        if (payloadLen > maxLocal) { const minLocal = ((usable - 12) * 32 / 255 | 0) - 23; const K = minLocal + (payloadLen - minLocal) % (usable - 4); localLen = K <= maxLocal ? K : minLocal; overflow = page.readUInt32BE(i2 + localLen); }
+        rows.push(decode(assemble(page.subarray(i2, i2 + localLen), payloadLen, overflow)));
+      }
+    }
+  };
+  try {
+    walk(1, true);
+    const master = rows.splice(0);
+    const root = master.find((r) => r[0] === 'table' && r[1] === table)?.[3];
+    if (typeof root !== 'number') return [];
+    walk(root, false);
+    return rows;
+  } catch { return []; }
+}
+
+function pbParse(b: Buffer): [number, number, number | Buffer][] | null {
+  const out: [number, number, number | Buffer][] = []; let i = 0;
+  const rv = (): number => { let s = 0, r = 0; for (;;) { const x = b[i++]; r |= (x & 0x7f) << s; if (!(x & 0x80)) break; s += 7; } return r >>> 0; };
+  try {
+    while (i < b.length) {
+      const tag = rv(); const fn = tag >> 3; const wt = tag & 7;
+      if (wt === 0) out.push([fn, 0, rv()]);
+      else if (wt === 2) { const ln = rv(); if (i + ln > b.length) return null; out.push([fn, 2, b.subarray(i, i + ln)]); i += ln; }
+      else if (wt === 1) { out.push([fn, 1, Number(b.readBigUInt64LE(i))]); i += 8; }
+      else if (wt === 5) { out.push([fn, 5, b.readUInt32LE(i)]); i += 4; }
+      else return null;
+    }
+  } catch { return null; }
+  return out;
+}
+const pbLen = (f: [number, number, number | Buffer][] | null, fn: number): Buffer | undefined => f?.find((x) => x[0] === fn && x[1] === 2)?.[2] as Buffer | undefined;
+const pbInt = (f: [number, number, number | Buffer][] | null, fn: number): number | undefined => f?.find((x) => x[0] === fn && x[1] === 0)?.[2] as number | undefined;
+const pbAll = (f: [number, number, number | Buffer][] | null, fn: number): Buffer[] => (f ?? []).filter((x) => x[0] === fn && x[1] === 2).map((x) => x[2] as Buffer);
+
+/** One gen_metadata.data blob → its context ledger (field path 1.9.10: total, window, and the section breakdown). */
+function ledgerOf(data: Buffer): AgGeneration | null {
+  const f1 = pbLen(pbParse(data), 1); if (!f1) return null;
+  const f9 = pbLen(pbParse(f1), 9); if (!f9) return null;
+  const f10 = pbLen(pbParse(f9), 10); if (!f10) return null;
+  const f = pbParse(f10); const total = pbInt(f, 1); if (total == null) return null;
+  const sections: AgSection[] = [];
+  const ledger = pbLen(f, 3);
+  if (ledger) for (const sec of pbAll(pbParse(ledger), 1)) { const sf = pbParse(sec); const name = pbLen(sf, 1); sections.push({ name: name ? name.toString('utf8') : '', tokens: pbInt(sf, 4) ?? 0 }); }
+  return { total, window: pbInt(f, 4) ?? null, sections };
+}
+
+const AG_CONVERSATIONS = [join('.gemini', 'antigravity', 'conversations'), join('.gemini', 'antigravity-cli', 'conversations')];
+const sectionTokens = (g: AgGeneration, match: RegExp): number => g.sections.find((s) => match.test(s.name))?.tokens ?? 0;
+
+/** One conversation DB → the peak-context row (largest generation), models used, and whether a -wal file may hide newer data. */
+function readConversationDb(path: string): ContextRow | null {
+  let buf: Buffer; try { buf = readFileSync(path); } catch { return null; }
+  const gens: AgGeneration[] = [];
+  for (const row of sqliteTable(buf, 'gen_metadata')) { const data = row[1]; if (Buffer.isBuffer(data)) { const g = ledgerOf(data); if (g) gens.push(g); } }
+  if (!gens.length) return null;
+  const peak = gens.reduce((a, b) => (b.total > a.total ? b : a));
+  const known = peak.sections.reduce((n, s) => n + s.tokens, 0);
+  const models = [...new Set((buf.toString('latin1').match(/gemini-[a-z0-9.]+-[a-z]+-(?:low|medium|high)/gi) ?? []).map((s) => s.toLowerCase()))];
+  return {
+    v: 1, at: new Date().toISOString(), db: basename(path), mtime: new Date(statSync(path).mtimeMs).toISOString(),
+    total: peak.total, window: peak.window,
+    system: sectionTokens(peak, /system/i), tools: sectionTokens(peak, /tool/i), messages: sectionTokens(peak, /message|chat/i),
+    other: Math.max(0, peak.total - known), models, gens: gens.length, partial: existsSync(`${path}-wal`),
+  };
+}
+
+const contextFile = (root: string, id: string): string => join(root, '.ia-core', 'runs', id, 'context.jsonl');
+export function readContext(root: string, id: string): ContextRow[] {
+  const file = contextFile(root, id); if (!existsSync(file)) return [];
+  const rows = new Map<string, ContextRow>();
+  for (const line of readFileSync(file, 'utf8').split('\n')) { if (!line.trim()) continue; try { const r = JSON.parse(line) as ContextRow; if (isRecord(r) && typeof r.db === 'string') rows.set(r.db, r); } catch { /* torn line */ } }
+  return [...rows.values()].sort((a, b) => a.mtime.localeCompare(b.mtime));
+}
+
+/** Scan Antigravity conversation DBs touched during the issue window and record their context rows. Returns what it found. */
+export function captureAntigravity(root: string, id: string, sinceMs: number, persist: boolean): ContextRow[] {
+  if (!issueRecord(root, id)) return [];
+  const found: ContextRow[] = [];
+  for (const dir of AG_CONVERSATIONS.map((d) => join(homedir(), d))) {
+    if (!existsSync(dir)) continue;
+    let names: string[]; try { names = readdirSync(dir); } catch { continue; }
+    for (const name of names) {
+      if (!name.endsWith('.db')) continue;
+      const file = join(dir, name);
+      let mtime: number; try { mtime = statSync(file).mtimeMs; } catch { continue; }
+      if (mtime < sinceMs) continue;
+      const row = readConversationDb(file);
+      if (row) found.push(row);
+    }
+  }
+  found.sort((a, b) => a.mtime.localeCompare(b.mtime));
+  if (persist && found.length) { mkdirSync(dirname(contextFile(root, id)), { recursive: true }); writeFileSync(contextFile(root, id), found.map((r) => `${JSON.stringify(r)}\n`).join(''), 'utf8'); }
+  return found;
+}
+
+/** When the issue started, approximated by the oldest file in its run dir; falls back to the last 24h so we never grab unrelated conversations. */
+function issueSince(root: string, id: string): number {
+  const dir = join(root, '.ia-core', 'runs', id);
+  let since = Infinity;
+  if (existsSync(dir)) for (const f of readdirSync(dir)) { try { since = Math.min(since, statSync(join(dir, f)).mtimeMs); } catch { /* skip */ } }
+  return Number.isFinite(since) ? since : Date.now() - 24 * 3600 * 1000;
+}
+
+const AG_TIER: Record<string, string> = { pro: 'strong', argon: 'medium', flash: 'cheap' };
+const tierOf = (model: string): string => AG_TIER[Object.keys(AG_TIER).find((k) => model.includes(`-${k}`)) ?? ''] ?? 'medium';
+const contextPeak = (rows: ContextRow[]): number => rows.reduce((n, r) => Math.max(n, r.total), 0);
+const contextModels = (rows: ContextRow[]): string[] => [...new Set(rows.flatMap((r) => r.models))].sort();
+
+function contextSection(rows: ContextRow[]): string {
+  const lines = [
+    'Gerado por `ia-core usage --write` no handoff — não editar. **Contabilidade de tokens de contexto do Antigravity, não custo:**',
+    'o Antigravity não expõe tokens de saída nem custo, só o tamanho do contexto (lado da entrada) por conversa. Pico por conversa.',
+    '',
+    '| Conversa | Modelos (tier) | System | Tools | Mensagens | Pico contexto | Janela |',
+    '| --- | --- | ---: | ---: | ---: | ---: | ---: |',
+  ];
+  for (const r of rows) {
+    const models = r.models.map((m) => `${m} (${tierOf(m)})`).join(', ') || '—';
+    lines.push(`| ${r.db.replace(/\.db$/, '')}${r.partial ? ' ⚠️' : ''} | ${models} | ${compact(r.system)} | ${compact(r.tools)} | ${compact(r.messages)} | ${compact(r.total)} | ${r.window ? compact(r.window) : '—'} |`);
+  }
+  lines.push(`| **Pico** | ${contextModels(rows).map((m) => tierOf(m)).filter((t, i, a) => a.indexOf(t) === i).join(', ') || '—'} | | | | **${compact(contextPeak(rows))}** | |`);
+  if (rows.some((r) => r.partial)) lines.push('', '⚠️ conversa com arquivo `-wal` aberto no momento da leitura: a última geração pode não estar contabilizada.');
+  return lines.join('\n');
+}
+
 function usageCommand(root: string, options: Options): number {
   const config = projectConfig(root);
   const id = options.values.get('issue');
@@ -325,21 +504,35 @@ function usageCommand(root: string, options: Options): number {
   const usage = issueUsage(root, id, config);
   const budget = issueBudget(record, config);
   const over = budget > 0 && usage.tokens >= budget;
-  if (options.flags.has('write') && usage.rows.length) {
-    // Handoff is single-threaded: compact the append-only ledger to one row per key.
-    writeFileSync(usageFile(root, id), usage.rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
-    const values: Record<string, string> = { tokens: String(usage.tokens) };
-    if (usage.cost !== null) values.cost = money(usage.cost);
-    writeFileSync(record.file, setSection(setFrontmatter(record.markdown, values), 'Custo', costSection(usage, budget), 'Limitações e handoff'), 'utf8');
+  // Antigravity leaves no cost/output tokens; capture its context-token ledger separately (opportunistic — no-op without it).
+  const context = captureAntigravity(root, id, issueSince(root, id), options.flags.has('write'));
+  if (options.flags.has('write')) {
+    let markdown = record.markdown;
+    const values: Record<string, string> = {};
+    if (usage.rows.length) {
+      // Handoff is single-threaded: compact the append-only ledger to one row per key.
+      writeFileSync(usageFile(root, id), usage.rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
+      values.tokens = String(usage.tokens);
+      if (usage.cost !== null) values.cost = money(usage.cost);
+      markdown = setSection(markdown, 'Custo', costSection(usage, budget), 'Limitações e handoff');
+    }
+    if (context.length) {
+      values.contextTokens = String(contextPeak(context));
+      markdown = setSection(markdown, 'Contexto (Antigravity)', contextSection(context), 'Limitações e handoff');
+    }
+    if (markdown !== record.markdown || Object.keys(values).length) writeFileSync(record.file, setFrontmatter(markdown, values), 'utf8');
   }
-  if (options.flags.has('json')) console.log(JSON.stringify({ id, tokens: usage.tokens, ...usage.total, unknown: usage.unknown, costUsd: usage.cost, budget: budget || null, overBudget: over, rows: usage.rows }, null, 2));
-  else if (!usage.rows.length) console.log(`IA-Core usage ${id}: not measured (no usage recorded — the Claude Code hooks write it; other tools are not measured yet).`);
+  if (options.flags.has('json')) console.log(JSON.stringify({ id, tokens: usage.tokens, ...usage.total, unknown: usage.unknown, costUsd: usage.cost, budget: budget || null, overBudget: over, rows: usage.rows, antigravity: context.length ? { contextPeak: contextPeak(context), models: contextModels(context), rows: context } : null }, null, 2));
   else {
-    const parts = [`IA-Core usage ${id}: ${compact(usage.tokens)} tokens`, `in ${compact(usage.total.input)} · out ${compact(usage.total.output)} · cache-w ${compact(usage.total.cacheWrite)} · cache-r ${compact(usage.total.cacheRead)}`];
-    if (usage.cost !== null) parts.push(usd(usage.cost));
-    if (budget) parts.push(`budget ${percent(usage.tokens, budget)} of ${compact(budget)}${over ? ' — OVER BUDGET' : usage.tokens >= budget * 0.8 ? ' — above 80%' : ''}`);
-    if (usage.unknown) parts.push(`${usage.unknown} call(s) unmeasured (total is a floor)`);
-    console.log(parts.join(' · '));
+    if (usage.rows.length) {
+      const parts = [`IA-Core usage ${id}: ${compact(usage.tokens)} tokens`, `in ${compact(usage.total.input)} · out ${compact(usage.total.output)} · cache-w ${compact(usage.total.cacheWrite)} · cache-r ${compact(usage.total.cacheRead)}`];
+      if (usage.cost !== null) parts.push(usd(usage.cost));
+      if (budget) parts.push(`budget ${percent(usage.tokens, budget)} of ${compact(budget)}${over ? ' — OVER BUDGET' : usage.tokens >= budget * 0.8 ? ' — above 80%' : ''}`);
+      if (usage.unknown) parts.push(`${usage.unknown} call(s) unmeasured (total is a floor)`);
+      console.log(parts.join(' · '));
+    }
+    if (context.length) console.log(`IA-Core context ${id}: Antigravity ${compact(contextPeak(context))} tokens de contexto (pico) · ${context.length} conversa(s) · ${contextModels(context).join(', ') || 'modelo desconhecido'} · contabilidade de contexto, não custo`);
+    else if (!usage.rows.length) console.log(`IA-Core usage ${id}: not measured (Claude Code grava tokens pelos hooks; Antigravity grava contexto no handoff; outras ferramentas ainda não).`);
   }
   return over ? EXIT.overBudget : EXIT.ok;
 }
@@ -859,6 +1052,9 @@ export function runProject(command: string | undefined, rest: string[], home?: s
   return undefined;
 }
 
+/** Commands of the global CLI (`dist/cli.js`) that the vendored runtime does not have. */
+const CLI_ONLY = ['init', 'update', 'check', 'validate'];
+
 const self = fileURLToPath(import.meta.url);
 const sameFile = (a: string, b: string): boolean => process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 if (process.argv[1] && sameFile(realpath(resolve(process.argv[1])), realpath(self))) {
@@ -869,9 +1065,14 @@ if (process.argv[1] && sameFile(realpath(resolve(process.argv[1])), realpath(sel
   let code: number;
   try {
     if (command === 'version') { console.log(VERSION); code = EXIT.ok; }
+    else if (command && CLI_ONLY.includes(command)) {
+      // Agents that find this file conclude the command does not exist; name the right binary instead.
+      console.error(`IA-Core: "${command}" is a command of the ia-core CLI, not of this project runtime.\nRun: ia-core ${command} .   (the global CLI on PATH; install once with: npm install -g ia-core)`);
+      code = EXIT.usage;
+    }
     else {
       const result = runProject(command, rest, home);
-      if (result === undefined) { console.log(`IA-Core project runtime ${VERSION}\n\nUsage: node .ia-core/bin/ia-core.mjs <command>\n${PROJECT_HELP}\n  version`); code = command && command !== '--help' && command !== '-h' ? EXIT.usage : EXIT.ok; }
+      if (result === undefined) { console.log(`IA-Core project runtime ${VERSION}\n\nUsage: node .ia-core/bin/ia-core.mjs <command>\n${PROJECT_HELP}\n  version\n\n  ${CLI_ONLY.join(', ')}: not here — use the global CLI: ia-core <command> . (npm install -g ia-core)`); code = command && command !== '--help' && command !== '-h' ? EXIT.usage : EXIT.ok; }
       else code = result;
     }
   } catch (error) {

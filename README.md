@@ -29,12 +29,13 @@ Everything here is done by scripts and hooks, so it costs no tokens.
 | Question | Answer |
 | --- | --- |
 | What did this issue cost? | Claude Code hooks read the transcripts when an agent or a turn finishes and append tokens per pipeline step to `.ia-core/runs/<ID>/usage.jsonl`. `ia-core usage` shows them, `--write` stamps the record at handoff, and `budget.tokensPerIssue` stops the pipeline (exit 5) when an issue passes it. A call with no recorded usage is unknown, never zero. |
+| How much context did Antigravity use? | Antigravity exposes no output tokens or cost, only a per-conversation context ledger in a local SQLite DB. At handoff `ia-core usage` reads it (dependency-free) for conversations active during the issue and records **context-token accounting — not cost** — to `.ia-core/runs/<ID>/context.jsonl`: peak context per conversation, the System Prompt / Tools / Chat Messages split, and the model tier used. `--write` stamps a separate `## Contexto (Antigravity)` section. It is never mixed with the Claude cost table. |
 | Which commits came through the pipeline? | A git `commit-msg` hook adds an `IA-Core-Issue: <ID>` trailer (from the `issue/<ID>` branch or the staged record). Exceptions carry `IA-Core-Bypass: <reason>`. |
 | Is the pipeline being followed? | `enforcement.mode`: `warn` (default) reports, `block` refuses — the coding tool cannot edit product files without an approved issue, push or discard work, and git refuses unattributed commits. `ia-core verify --range` is the same audit for CI. |
 | Is quality holding? | `ia-core metrics`: first-pass rate, remediation cycles, tokens by role, pipeline share of commits and lines, and code turnover — lines rewritten or deleted within 30 days, pipeline vs outside. |
 | How is the team doing? | `ia-core summary <dir> <dir> …` and `ia-core metrics <dir> …` roll several projects up; `--json` feeds a dashboard. |
 
-Limits, stated plainly: usage is measured, and edits are guarded by hooks, for Claude Code only (Codex and Antigravity issues show as "not measured"); the hooks stop accidents and drift, not someone determined to go around them — CI `verify` is the check that does not depend on a developer's machine; "pipeline share" counts commits attributed to an issue, not "written by AI".
+Limits, stated plainly: cost (input/output tokens) is measured, and edits are guarded by hooks, for Claude Code only. Antigravity has no cost or output tokens to read, so it is measured as **context tokens, not cost** (Codex issues still show "not measured"). The hooks stop accidents and drift, not someone determined to go around them — CI `verify` is the check that does not depend on a developer's machine; "pipeline share" counts commits attributed to an issue, not "written by AI". Antigravity's SQLite layout is community-reverse-engineered: a reading that does not add up is dropped rather than reported wrong, and a future Antigravity update may need the reader adjusted.
 
 ## Quick start
 
@@ -88,7 +89,8 @@ The last four also run inside a project without the CLI installed: `node .ia-cor
 | `ia-core.json` | project | Commands, model tiers, OpenAPI path, git policy |
 | `.ia-core/issues/<ID>.md` | project (versioned) | The record: request, decisions, plan, criteria → evidence, verification, findings, history of agent calls, handoff |
 | `.ia-core/runs/<ID>/NN-<agent>.md` | project (versioned) | Full report of each agent call, written by the agent; indexed by the record's Histórico |
-| `.ia-core/runs/<ID>/usage.jsonl` | hooks (versioned) | Tokens per agent call and per session, appended by the hooks |
+| `.ia-core/runs/<ID>/usage.jsonl` | hooks (versioned) | Tokens per agent call and per session, appended by the hooks (Claude Code) |
+| `.ia-core/runs/<ID>/context.jsonl` | `usage` (versioned) | Antigravity context-token accounting per conversation, written at handoff — context size, not cost |
 | `.ia-core/bin/ia-core.mjs` | IA-Core | Project runtime: hooks, git and CI run it from the repository |
 | `.claude/settings.json` → `hooks` | merged | IA-Core's four hook entries are added; everything else in the file is kept |
 | `.git/hooks/commit-msg` | per clone | Issue trailer and enforcement; each clone runs `node .ia-core/bin/ia-core.mjs hooks` once |

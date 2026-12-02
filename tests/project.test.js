@@ -147,6 +147,16 @@ test('summary and metrics roll several projects up for the tech lead', () => wor
   assert.match(metrics, /Tokens\s+not measured/);
 }));
 
+test('the vendored runtime points CLI-only commands (check, init, update, validate) to the global ia-core', () => workspace((project) => {
+  install(project);
+  for (const command of ['check', 'init', 'update', 'validate']) {
+    const output = core(project, [command, '.'], { expected: 2 });
+    assert.match(output, new RegExp(`Run: ia-core ${command} \\.`), command);
+    assert.match(output, /npm install -g ia-core/, command);
+  }
+  assert.match(core(project, ['--help']), /check, validate: not here — use the global CLI/);
+}));
+
 test('shellDenial matches whole git commands, not text that mentions them', () => {
   for (const command of ['git push', 'git push origin main --force', 'npm test && git push', 'cd app; git -C . push', 'FOO=1 git reset --hard HEAD~1', 'git clean -fd', 'git branch -D old', 'git checkout .', 'git restore .', 'node .ia-core/bin/ia-core.mjs bypass "x"', 'node "D:/core/dist/cli.js" bypass urgent']) assert.ok(shellDenial(command), command);
   for (const command of ['git status', 'git commit -m "docs: explain git push"', 'echo "git reset --hard"', 'git checkout -b issue/WI-001', 'git restore --staged src/a.js', 'git branch -d merged', 'git clean -n', 'git log --oneline', 'node .ia-core/bin/ia-core.mjs usage --issue WI-001', 'grep -r bypass src']) assert.equal(shellDenial(command), null, command);

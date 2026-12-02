@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.1 — 2026-12-01
+
+### Added
+- Antigravity: **contabilidade de tokens de contexto (não custo)**. O Antigravity não expõe tokens de saída nem custo — só o ledger de contexto por conversa, num SQLite local (`~/.gemini/antigravity/conversations/<uuid>.db`, mesmo schema no CLI `agy`). No handoff, `ia-core usage` lê esse banco **sem dependência** (formato SQLite + decode de protobuf, sem npm e sem `node:sqlite`), para as conversas ativas na janela da issue (correlação por tempo — o `.db` não guarda o caminho do repo de forma confiável), e grava `.ia-core/runs/<ID>/context.jsonl`: pico de contexto por conversa, split System Prompt / Tools / Chat Messages, janela do modelo e tier (`gemini-*-pro` → strong, `-flash` → cheap, `-argon` → medium).
+- `ia-core usage --write` carimba uma seção separada `## Contexto (Antigravity)` no registro e `contextTokens` no frontmatter. Nunca é misturado com a tabela de Custo do Claude. `--json` ganha um bloco `antigravity`.
+
+### Fixed
+- Preflight: agentes abriam `.ia-core/bin/ia-core.mjs` (o runtime do projeto, que nunca teve `check`), concluíam que o comando não existia e travavam o pipeline. Agora o runtime do projeto responde a `check`, `init`, `update` e `validate` com o comando certo — `ia-core <comando> .`, o CLI global no PATH — e exit 2; o `--help` dele diz o mesmo. O passo 1 do preflight no skill nomeia o CLI global.
+
+### Notas
+- O layout SQLite do Antigravity é engenharia reversa da comunidade (campos de protobuf sem rótulo): uma leitura que não fecha é descartada, não reportada errada. Um update do Antigravity pode exigir ajuste do leitor — há teste com fixture (`tests/antigravity.test.js`) que fixa o decode.
+- Sem tokens de saída, não há custo em USD para o Antigravity; é contabilidade do tamanho do contexto (lado da entrada).
+
 ## 0.4.0 — 2026-11-22
 
 ### Added

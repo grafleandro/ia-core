@@ -19,7 +19,7 @@ Result is short: `ok`, `bloqueado: <why>`, `T01–T03 ok`, `S1 alta`, `needs-hum
 
 ## 0. Preflight (every run)
 
-1. Run `ia-core check .` — it updates IA-Core by itself.
+1. Run `ia-core check .` (global CLI, not `.ia-core/bin`) — it updates IA-Core itself.
    - exit 6 (project updated): ask the human to restart the session. Stop.
    - exit 3 (outdated, not fixed): show its output. Stop.
    - exit 4 (`.ia-core` ignored by git): the record would not be versioned. Ask the human to remove it from `.gitignore`. Stop.

@@ -57,6 +57,7 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   const order = ['## 1. Architect', '## 2. Human plan approval', 'mode **write**', '`ia-designer`', '## 4. Implementers', '`ia-security`', '`ia-reviewer`', 'mode **run**'].map((marker) => skill.indexOf(marker));
   assert.ok(order.every((position, index) => position >= 0 && (index === 0 || position > order[index - 1])), `pipeline order in SKILL.md: ${order}`);
   assert.match(skill, /Run `ia-core check \.`[\s\S]*exit 6[\s\S]*exit 3[\s\S]*exit 4/, 'preflight runs the self-updating check');
+  assert.match(skill, /check \.` \(global CLI, not `\.ia-core\/bin`\)/, 'preflight names the global CLI, not the vendored runtime');
   assert.ok(skill.includes(`npm install -g ${PACKAGE.name}`), 'the skill names the published package');
   assert.match(skill, /then set `status: in-progress`/, 'the guard keys on the status set at plan approval');
   assert.match(skill, /usage --issue <ID> --write[\s\S]*verify --issue <ID>/, 'handoff stamps usage, then verifies the record');
