@@ -1,0 +1,26 @@
+{
+  "name": "default",
+  "readOnly": true,
+  "pipelineSummary": "Architect → human plan approval → tests + design → implementers → security → review → verification → handoff",
+  "loop": {
+    "maxRemediation": 3,
+    "blocking": "unmet criterion, failing required check, regression or data-integrity risk, critical/high security finding, out-of-scope change, weakened or skipped test"
+  },
+  "runFileOrder": ["01-architect", "02-tester-write", "03-designer", "04-implementer-<group>", "05-security", "06-reviewer", "07-tester-run"],
+  "steps": [
+    { "id": "preflight", "n": "0", "title": "Preflight", "kind": "system" },
+    { "id": "architect", "n": "1", "title": "Architect", "kind": "agent", "agent": "ia-architect", "tier": "strong", "blocking": true, "runFile": "01-architect" },
+    { "id": "approval", "n": "2", "title": "Human plan approval", "kind": "gate", "gate": "human", "note": "the only gate" },
+    { "id": "tests-design", "n": "3", "title": "Tests and design", "kind": "parallel", "parallel": [
+      { "id": "tester-write", "title": "Tester (write)", "kind": "agent", "agent": "ia-tester", "mode": "write", "tier": "medium", "runFile": "02-tester-write" },
+      { "id": "designer", "title": "Designer", "kind": "agent", "agent": "ia-designer", "tier": "cheap", "condition": "design=yes", "runFile": "03-designer" }
+    ] },
+    { "id": "implementers", "n": "4", "title": "Implementers", "kind": "agent", "agent": "ia-implementer", "tier": "cheap", "parallelN": true, "runFile": "04-implementer-<group>" },
+    { "id": "review-chain", "n": "5-7", "title": "Security -> Review -> Verification", "kind": "sequence", "sequence": [
+      { "id": "security", "title": "Security", "kind": "agent", "agent": "ia-security", "tier": "medium", "runFile": "05-security" },
+      { "id": "reviewer", "title": "Review", "kind": "agent", "agent": "ia-reviewer", "tier": "medium", "runFile": "06-reviewer" },
+      { "id": "verify", "title": "Verification", "kind": "agent", "agent": "ia-tester", "mode": "run", "tier": "medium", "runFile": "07-tester-run" }
+    ] },
+    { "id": "handoff", "n": "8", "title": "Handoff", "kind": "system" }
+  ]
+}
