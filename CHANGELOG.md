@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.0 — não publicado
+
+### Added
+- **Fluxo como dado + `ia-core studio`.** O pipeline (antes só prosa no `SKILL.md`) agora é um spec estruturado (`templates/flows/default.json`): passos, agentes, tiers, paralelo/sequência, gate, condição e loop (`maxRemediation`). O `SKILL.md` é gerado desse spec (`src/flow.ts`) — idêntico ao de antes no default.
+- **Camadas default/custom.** O default do pacote é **somente leitura** e atualizado pelo `update`; você clona para um fluxo custom em `.ia-core/flows/<nome>.json` e/ou sobrescreve agentes em `.ia-core/agents/<nome>.md` — ambos sobrevivem ao `update`. `ia-core.json.flow` escolhe o fluxo efetivo; `install`/`update`/`check` geram o `SKILL.md` a partir dele (fallback defensivo pro estático).
+- **`ia-core studio [dir]`.** Editor local (servidor em `127.0.0.1`, Node `http` puro, sem dependência) com canvas: clicar num nó edita tier (fluxo) e prompt/tools/esforço (agente); clonar o default e **Aplicar** regenera os arquivos.
+- **Esforço por agente.** Override opcional `effort` → `effort:` no Claude Code e `model_reasoning_effort` no Codex; **ignorado no Antigravity** (não há parâmetro de esforço por agente).
+
+### Notes
+- Retrocompatível: sem fluxo/agente custom, o comportamento é o de 0.4.x (o `SKILL.md` gerado do default é idêntico ao shipado).
+
 ## 0.4.3 — 2026-12-18
 
 ### Changed

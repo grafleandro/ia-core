@@ -1,6 +1,6 @@
 {
   "name": "ia-core",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "type": "module",
   "description": "Engineering pipeline for AI-assisted implementation: architect, TDD, parallel implementers, security, review, verification — on cheap models with few tokens, measured and enforced per issue",
   "license": "MIT",
