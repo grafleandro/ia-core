@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { checkWorkspace, EXIT, initializeWorkspace, RUNTIME_VERSION, updateWorkspace, validateManifest } from './runtime.js';
 import { PROJECT_HELP, runProject } from './project.mjs';
+import { startStudio } from './studio.js';
 
 function help(): void {
   console.log(`IA Engineering Core ${RUNTIME_VERSION}
@@ -15,6 +16,7 @@ Usage:
                                  Exit 0 current · 6 updated, restart the session · 3 outdated, not fixed · 4 .ia-core ignored by git
                                  --no-update only reports. IA_CORE_NO_SELF_UPDATE=1 keeps the CLI version
   ia-core validate [directory]   Validate ia-core.json
+  ia-core studio [directory]     Open the local editor for flows and agents (default is read-only; clone to edit)
   ia-core version | --help
 
 Project commands: ia-core <command>, or inside a project without the Core: node .ia-core/bin/ia-core.mjs <command>
@@ -41,6 +43,7 @@ try {
     case 'update': code = updateWorkspace(positional[0], option('adapters')); break;
     case 'check': code = checkWorkspace(rest.find((value) => !value.startsWith('--')), !rest.includes('--no-update')); break;
     case 'validate': code = validateManifest(positional[0]); break;
+    case 'studio': code = startStudio(positional[0]); break;
     case 'version': console.log(RUNTIME_VERSION); break;
     case '--help': case '-h': case undefined: help(); break;
     default: {

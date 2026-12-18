@@ -114,8 +114,9 @@ export function projectModels(root: string): Models {
   return models;
 }
 
-function agentContent(core: string, adapter: Adapter, name: string, models: Models): string {
-  const source = readFileSync(join(core, TEMPLATES, '.claude', 'agents', `${name}.md`), 'utf8');
+function agentContent(core: string, root: string, adapter: Adapter, name: string, models: Models): string {
+  const override = join(root, '.ia-core', 'agents', `${name}.md`);
+  const source = readFileSync(existsSync(override) ? override : join(core, TEMPLATES, '.claude', 'agents', `${name}.md`), 'utf8');
   const match = source.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/);
   if (!match) throw new Error(`Invalid agent template frontmatter: ${name}`);
   const tier = match[1].match(/^model:\s*\{\{(\w+)\}\}\s*$/m)?.[1];
@@ -150,8 +151,8 @@ function skillContent(core: string, root: string): string | undefined {
   return renderSkill(loadFlow(flowPath), readFileSync(templatePath, 'utf8'));
 }
 
-function renderManaged(core: string, file: ManagedFile, models: Models, skill?: string): string {
-  if (slash(file.source).includes('/.claude/agents/')) return agentContent(core, file.adapter, basename(file.source, '.md'), models);
+function renderManaged(core: string, root: string, file: ManagedFile, models: Models, skill?: string): string {
+  if (slash(file.source).includes('/.claude/agents/')) return agentContent(core, root, file.adapter, basename(file.source, '.md'), models);
   if (skill !== undefined && slash(file.source).endsWith('/ia-core-issue/SKILL.md')) return skill;
   const path = join(core, file.source);
   if (!existsSync(path)) throw new Error(`IA-Core template is missing: ${path}`);
@@ -270,7 +271,7 @@ export function initializeWorkspace(targetArg = '.', adapterArg?: string): numbe
   ];
   const managed = managedTemplates(adapters);
   const skill = skillContent(core, root);
-  for (const file of managed) writes.push([join(root, file.target), renderManaged(core, file, models, skill)]);
+  for (const file of managed) writes.push([join(root, file.target), renderManaged(core, root, file, models, skill)]);
   const managedTargets = new Set(managed.map((file) => file.target));
 
   const installed: string[] = [];
@@ -343,7 +344,7 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
       removed.push(relative);
       continue;
     }
-    const content = renderManaged(core, template, models, skill);
+    const content = renderManaged(core, root, template, models, skill);
     const digest = hash(content);
     if (existsSync(destination) && hash(readFileSync(destination, 'utf8')) === digest) unchanged.push(relative);
     else {
@@ -475,7 +476,7 @@ function inspect(root: string, found: Installed): Inspection {
   for (const entry of found.files) {
     const template = byTarget.get(entry.path);
     if (!template) { outdated.push(`${entry.path} (no longer shipped)`); continue; }
-    if (hash(renderManaged(core, template, models, skill)) !== entry.sha256) outdated.push(entry.path);
+    if (hash(renderManaged(core, root, template, models, skill)) !== entry.sha256) outdated.push(entry.path);
     const destination = join(root, entry.path);
     if (!existsSync(destination)) missing.push(entry.path);
     else if (hash(readFileSync(destination, 'utf8')) !== entry.sha256) modified.push(entry.path);
