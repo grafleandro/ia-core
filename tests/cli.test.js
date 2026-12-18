@@ -528,3 +528,24 @@ test('cli usage: version, help and unknown command', () => {
   assert.match(run([]), /Usage:/);
   assert.match(run(['nope'], 2), /Unknown command: nope/);
 });
+
+test('a custom flow renders the SKILL.md and update preserves it', () => workspace((project) => {
+  run(['init', project]);
+  assert.equal(
+    read(project, '.claude', 'skills', 'ia-core-issue', 'SKILL.md'),
+    read('templates', 'project', '.claude', 'skills', 'ia-core-issue', 'SKILL.md'),
+    'the default flow installs the shipped SKILL.md',
+  );
+  const flow = JSON.parse(read('templates', 'flows', 'default.json'));
+  flow.name = 'mine'; flow.readOnly = false; flow.loop.maxRemediation = 5;
+  mkdirSync(join(project, '.ia-core', 'flows'), { recursive: true });
+  writeFileSync(join(project, '.ia-core', 'flows', 'mine.json'), JSON.stringify(flow, null, 2));
+  const cfg = readJson(project, 'ia-core.json'); cfg.flow = 'mine';
+  writeFileSync(join(project, 'ia-core.json'), JSON.stringify(cfg, null, 2));
+  run(['update', project]);
+  const skill = read(project, '.claude', 'skills', 'ia-core-issue', 'SKILL.md');
+  assert.match(skill, /max 5 cycles/);
+  assert.match(skill, /After cycle 5/);
+  assert.ok(existsSync(join(project, '.ia-core', 'flows', 'mine.json')), 'update keeps the custom flow file');
+  assert.match(run(['check', project]), /up to date/);
+}));

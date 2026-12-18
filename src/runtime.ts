@@ -1,4 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { loadFlow, renderSkill } from './flow.js';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -136,8 +137,22 @@ function agentContent(core: string, adapter: Adapter, name: string, models: Mode
   return `name = ${JSON.stringify(name.replaceAll('-', '_'))}\ndescription = ${JSON.stringify(description)}\n${model ? `model = ${JSON.stringify(model)}\n` : ''}developer_instructions = ${JSON.stringify(body)}\n`;
 }
 
-function renderManaged(core: string, file: ManagedFile, models: Models): string {
+/** The ia-core-issue SKILL.md rendered from the project's selected flow: the package default, or a custom clone under .ia-core/flows. */
+function skillContent(core: string, root: string): string | undefined {
+  const templatePath = join(core, 'templates', 'flows', 'skill.template.md');
+  if (!existsSync(templatePath)) return undefined; // flows not shipped (older install): fall back to the static SKILL.md
+  let name = 'default';
+  const config = join(root, 'ia-core.json');
+  if (existsSync(config)) { try { const f = (readJson<{ flow?: unknown }>(config)).flow; if (typeof f === 'string' && f.trim()) name = f.trim(); } catch { /* unreadable: default */ } }
+  let flowPath = join(core, 'templates', 'flows', 'default.json');
+  if (name !== 'default') { const custom = join(root, '.ia-core', 'flows', `${name}.json`); if (existsSync(custom)) flowPath = custom; }
+  if (!existsSync(flowPath)) return undefined;
+  return renderSkill(loadFlow(flowPath), readFileSync(templatePath, 'utf8'));
+}
+
+function renderManaged(core: string, file: ManagedFile, models: Models, skill?: string): string {
   if (slash(file.source).includes('/.claude/agents/')) return agentContent(core, file.adapter, basename(file.source, '.md'), models);
+  if (skill !== undefined && slash(file.source).endsWith('/ia-core-issue/SKILL.md')) return skill;
   const path = join(core, file.source);
   if (!existsSync(path)) throw new Error(`IA-Core template is missing: ${path}`);
   return readFileSync(path, 'utf8');
@@ -248,13 +263,14 @@ export function initializeWorkspace(targetArg = '.', adapterArg?: string): numbe
   const models = projectModels(root); // defaults unless an ia-core.json already exists
 
   const writes: Array<[string, string]> = [
-    [join(root, 'ia-core.json'), `${JSON.stringify({ name: basename(root), version: '0.1.0', coreVersion: RUNTIME_VERSION, description: 'Project running the IA-Core issue pipeline.', commands: detectCommands(root), models, api: { openapi: 'openapi.yaml' }, git: { commitPerTask: false }, ...DEFAULT_GOVERNANCE }, null, 2)}\n`],
+    [join(root, 'ia-core.json'), `${JSON.stringify({ name: basename(root), version: '0.1.0', coreVersion: RUNTIME_VERSION, description: 'Project running the IA-Core issue pipeline.', commands: detectCommands(root), models, api: { openapi: 'openapi.yaml' }, git: { commitPerTask: false }, flow: 'default', ...DEFAULT_GOVERNANCE }, null, 2)}\n`],
     [join(root, '.ia-core', 'config.json'), `${JSON.stringify({ coreVersion: RUNTIME_VERSION, issuesDirectory: '.ia-core/issues' }, null, 2)}\n`],
     [join(root, '.ia-core', 'issues', '.gitkeep'), ''],
     [join(root, 'README.ia-core.md'), readFileSync(join(core, TEMPLATES, 'README.ia-core.md'), 'utf8')],
   ];
   const managed = managedTemplates(adapters);
-  for (const file of managed) writes.push([join(root, file.target), renderManaged(core, file, models)]);
+  const skill = skillContent(core, root);
+  for (const file of managed) writes.push([join(root, file.target), renderManaged(core, file, models, skill)]);
   const managedTargets = new Set(managed.map((file) => file.target));
 
   const installed: string[] = [];
@@ -299,6 +315,7 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
   let adapters = found.adapters;
   if (adapterArg) adapters = [...new Set([...adapters, ...adaptersFrom(adapterArg)])];
   const models = projectModels(root);
+  const skill = skillContent(core, root);
   const templates = managedTemplates(adapters);
   const byTarget = new Map(templates.map((file) => [file.target, file]));
   const managedPaths = found.files.map((file) => file.path);
@@ -326,7 +343,7 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
       removed.push(relative);
       continue;
     }
-    const content = renderManaged(core, template, models);
+    const content = renderManaged(core, template, models, skill);
     const digest = hash(content);
     if (existsSync(destination) && hash(readFileSync(destination, 'utf8')) === digest) unchanged.push(relative);
     else {
@@ -451,13 +468,14 @@ type Inspection = { outdated: string[]; modified: string[]; missing: string[]; g
 function inspect(root: string, found: Installed): Inspection {
   const core = coreRoot();
   const models = projectModels(root);
+  const skill = skillContent(core, root);
   const templates = managedTemplates(found.adapters);
   const byTarget = new Map(templates.map((file) => [file.target, file]));
   const outdated: string[] = []; const modified: string[] = []; const missing: string[] = [];
   for (const entry of found.files) {
     const template = byTarget.get(entry.path);
     if (!template) { outdated.push(`${entry.path} (no longer shipped)`); continue; }
-    if (hash(renderManaged(core, template, models)) !== entry.sha256) outdated.push(entry.path);
+    if (hash(renderManaged(core, template, models, skill)) !== entry.sha256) outdated.push(entry.path);
     const destination = join(root, entry.path);
     if (!existsSync(destination)) missing.push(entry.path);
     else if (hash(readFileSync(destination, 'utf8')) !== entry.sha256) modified.push(entry.path);
@@ -552,6 +570,7 @@ export function validateManifest(targetArg = '.'): number {
     }
     if (data.api !== undefined && (!isRecord(data.api) || (data.api.openapi !== undefined && typeof data.api.openapi !== 'string'))) errors.push('api.openapi must be a string path');
     if (data.git !== undefined && (!isRecord(data.git) || (data.git.commitPerTask !== undefined && typeof data.git.commitPerTask !== 'boolean'))) errors.push('git.commitPerTask must be a boolean');
+    if (data.flow !== undefined && (typeof data.flow !== 'string' || !data.flow.trim())) errors.push('flow must be a non-empty string (a flow name under .ia-core/flows, or "default")');
     if (data.enforcement !== undefined) {
       if (!isRecord(data.enforcement)) errors.push('enforcement must be an object with mode and exempt');
       else {

@@ -16,6 +16,7 @@
   },
   "api": { "openapi": "openapi.yaml" },
   "git": { "commitPerTask": false },
+  "flow": "default",
   "enforcement": { "mode": "warn", "exempt": [] },
   "budget": { "tokensPerIssue": 0 },
   "pricing": {}
