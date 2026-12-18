@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.4.2';
+export const VERSION = '0.4.3';
 export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
 
 // ---------------------------------------------------------------- helpers
@@ -532,7 +532,7 @@ function usageCommand(root: string, options: Options): number {
       console.log(parts.join(' · '));
     }
     if (context.length) console.log(`IA-Core context ${id}: Antigravity ${compact(contextPeak(context))} tokens de contexto (pico) · ${context.length} conversa(s) · ${contextModels(context).join(', ') || 'modelo desconhecido'} · contabilidade de contexto, não custo`);
-    else if (!usage.rows.length) console.log(`IA-Core usage ${id}: not measured (Claude Code grava tokens pelos hooks; Antigravity grava contexto no handoff; outras ferramentas ainda não).`);
+    else if (!usage.rows.length) console.log(`IA-Core usage ${id}: não medido. Só o Claude Code mede tokens (via hooks). O plugin do Antigravity não grava uso em disco, então não é medido; outras ferramentas ainda não.`);
   }
   return over ? EXIT.overBudget : EXIT.ok;
 }

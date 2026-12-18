@@ -71,5 +71,5 @@ test('a conversation older than the issue window is not attributed to it', () =>
 test('no Antigravity data is a silent no-op, not an error', () => scene(({ home, project }) => {
   const out = JSON.parse(usage(project, home, ['--json']));
   assert.equal(out.antigravity, null);
-  assert.match(usage(project, home), /not measured/);
+  assert.match(usage(project, home), /não medido/);
 }));

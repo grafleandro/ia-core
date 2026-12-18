@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.3 — 2026-12-18
+
+### Changed
+- `usage`: a mensagem de "não medido" agora é precisa — tokens só são medidos no Claude Code (hooks); o **plugin do Antigravity (`google.google-antigravity`) não grava uso em disco**, então não é medido (o standalone grava `gen_metadata`, que o `usage` ainda lê). Antes a mensagem dizia que o Antigravity gravava contexto no handoff, o que não vale pro plugin.
+
 ## 0.4.2 — 2026-12-02
 
 ### Fixed

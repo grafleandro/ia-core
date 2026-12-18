@@ -115,7 +115,7 @@ test('usage: hooks record tokens per issue and per pipeline step from Claude Cod
   assert.match(core(project, ['usage', '--issue', 'WI-001'], { expected: 5 }), /OVER BUDGET/);
   assert.match(core(project, ['usage', '--issue', 'WI-404'], { expected: 1 }), /No issue record/);
   record(project, 'WI-003', { status: 'draft', phase: 'architecture' });
-  assert.match(core(project, ['usage', '--issue', 'WI-003']), /not measured/);
+  assert.match(core(project, ['usage', '--issue', 'WI-003']), /não medido/);
   const table = core(project, ['usage']);
   assert.match(table, /^WI-001\s+4\.1k\s+21\s+201\s+500\s+3\.4k\s+—\s+103%$/m);
   assert.match(table, /^WI-003\s+—\s+—\s+—\s+—\s+—\s+—\s+—$/m);
