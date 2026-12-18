@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
 const studio = await import(pathToFileURL(resolve('dist/studio.js')).href);
-const { initializeWorkspace } = await import(pathToFileURL(resolve('dist/runtime.js')).href);
+const { initializeWorkspace, updateWorkspace } = await import(pathToFileURL(resolve('dist/runtime.js')).href);
 const read = (...p) => readFileSync(join(...p), 'utf8');
 
 function project(fn) {
@@ -61,3 +61,15 @@ test('the studio server serves the state and the page', async () => {
     await new Promise((r) => srv.close(r));
   } finally { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
 });
+
+test('an agent effort override renders for Claude and Codex and is ignored by Antigravity', () => project((root) => {
+  studio.saveAgentOverride(root, 'ia-architect', { body: 'arquiteto', tier: 'strong', tools: ['Read'], effort: 'medium' });
+  updateWorkspace(root, 'all');
+  assert.match(read(root, '.claude', 'agents', 'ia-architect.md'), /^effort: medium$/m);
+  assert.match(read(root, '.codex', 'agents', 'ia_architect.toml'), /model_reasoning_effort = "medium"/);
+  assert.doesNotMatch(read(root, '.agents', 'agents', 'ia-architect.md'), /effort|model_reasoning_effort/);
+}));
+
+test('an invalid effort value is refused', () => project((root) => {
+  assert.throws(() => studio.saveAgentOverride(root, 'ia-architect', { body: 'x', tier: 'strong', tools: [], effort: 'ultra' }), /esforço inválido/);
+}));

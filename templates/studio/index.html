@@ -153,8 +153,8 @@ function drawInsp(n){
       <div class="seg" id="segTier">${["strong","medium","cheap"].map(t=>`<button data-v="${t}" aria-pressed="${n.tier===t}" ${dis}>${t}</button>`).join("")}</div></div>
     <div class="field"><label class="lbl">Prompt / papel (do agente)</label><textarea id="body" ${dis}>${esc(ag.body||"")}</textarea></div>
     <div class="field"><label class="lbl">Tools (do agente)</label><div class="tools">${TOOLS.map(t=>`<label class="tool"><input type="checkbox" value="${t}" ${ag.tools.includes(t)?"checked":""} ${dis}>${t}</label>`).join("")}</div></div>
-    <div class="field"><label class="lbl">Modelo concreto <span class="new">futuro</span> / Esforço <span class="new">a confirmar</span></label>
-      <select class="in" disabled><option>herdar do tier</option></select></div>
+    <div class="field"><label class="lbl">Esforço <span class="new">Claude/Codex · ignorado no Antigravity</span></label>
+      <select class="in" id="effort" ${dis}>${["","low","medium","high"].map(e=>`<option value="${e}" ${(ag.effort||"")===e?"selected":""}>${e||"(herdar do tier)"}</option>`).join("")}</select></div>
     <button class="btn primary" id="saveAgent" ${dis} style="width:100%">Salvar agente</button>`;
   if(ro())return;
   $("#segTier").querySelectorAll("button").forEach(b=>b.onclick=async()=>{
@@ -163,8 +163,9 @@ function drawInsp(n){
   $("#saveAgent").onclick=async()=>{
     const tier=$("#segTier button[aria-pressed=true]")?.dataset.v||n.tier;
     const tools=[...insp.querySelectorAll(".tool input:checked")].map(c=>c.value);
-    await api("/api/agent",{name:n.agent,body:$("#body").value,tier,tools});
-    agents[n.agent]={...ag,body:$("#body").value,tools,overridden:true}; toast("agente salvo"); drawInsp(n);
+    const effort=$("#effort")?.value||"";
+    await api("/api/agent",{name:n.agent,body:$("#body").value,tier,tools,effort});
+    agents[n.agent]={...ag,body:$("#body").value,tools,effort,overridden:true}; toast("agente salvo"); drawInsp(n);
   };
 }
 function loopField(dis){return `<div class="field"><label class="lbl">Máx. ciclos de remediação</label><input type="text" id="maxrem" value="${flow.loop?.maxRemediation??3}" style="max-width:90px" ${dis}></div><button class="btn" id="saveLoop" ${dis}>Salvar</button>`;}

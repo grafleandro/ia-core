@@ -13,14 +13,15 @@ const TIERS = ['strong', 'medium', 'cheap'] as const;
 type Tier = typeof TIERS[number];
 const coreRoot = (): string => resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-interface AgentView { name: string; tier: string; tools: string[]; description: string; body: string; overridden: boolean }
+interface AgentView { name: string; tier: string; effort: string; tools: string[]; description: string; body: string; overridden: boolean }
 
-function parseAgent(source: string): { tier: string; tools: string[]; description: string; body: string } {
+function parseAgent(source: string): { tier: string; effort: string; tools: string[]; description: string; body: string } {
   const match = source.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/);
   const front = match ? match[1] : '';
   const body = (match ? match[2] : source).trim();
   return {
     tier: front.match(/^model:\s*\{\{(\w+)\}\}\s*$/m)?.[1] ?? '',
+    effort: front.match(/^effort:\s*(\w+)\s*$/m)?.[1] ?? '',
     tools: (front.match(/^tools:\s*(.*)$/m)?.[1] ?? '').split(',').map((tool) => tool.trim()).filter(Boolean),
     description: front.match(/^description:\s*(.*)$/m)?.[1]?.trim() ?? '',
     body,
@@ -96,14 +97,19 @@ export function selectFlow(root: string, name: string): void {
 }
 
 /** Write an agent override under .ia-core/agents, in the same frontmatter format the renderer expects. */
-export function saveAgentOverride(root: string, name: string, data: { body: string; tier: string; tools: string[]; description?: string }): void {
+const EFFORTS = ['low', 'medium', 'high'];
+export function saveAgentOverride(root: string, name: string, data: { body: string; tier: string; tools: string[]; description?: string; effort?: string }): void {
   if (!AGENT_NAMES.includes(name)) throw new Error(`agente desconhecido: ${name}`);
   if (!TIERS.includes(data.tier as Tier)) throw new Error(`tier inválido: ${data.tier} (use ${TIERS.join(', ')})`);
+  const effort = data.effort?.trim();
+  if (effort && !EFFORTS.includes(effort)) throw new Error(`esforço inválido: ${effort} (use ${EFFORTS.join(', ')}; ignorado no Antigravity)`);
   const description = data.description?.trim() || parseAgent(readFileSync(agentSource(root, name).path, 'utf8')).description;
   const dir = join(root, '.ia-core', 'agents');
   mkdirSync(dir, { recursive: true });
-  const file = ['---', `name: ${name}`, `description: ${description}`, `tools: ${data.tools.join(', ')}`, `model: {{${data.tier}}}`, '---', '', data.body.trim(), ''].join('\n');
-  writeFileSync(join(dir, `${name}.md`), file, 'utf8');
+  const lines = ['---', `name: ${name}`, `description: ${description}`, `tools: ${data.tools.join(', ')}`, `model: {{${data.tier}}}`];
+  if (effort) lines.push(`effort: ${effort}`);
+  lines.push('---', '', data.body.trim(), '');
+  writeFileSync(join(dir, `${name}.md`), lines.join('\n'), 'utf8');
 }
 
 /** Regenerate the installed files (SKILL.md + agents) from the effective flow and overrides. */
@@ -127,7 +133,7 @@ export function studioServer(root: string): Server {
           if (url.pathname === '/api/clone') { const flow = cloneDefault(root, String(body.name ?? '')); selectFlow(root, flow.name); return json(200, { ok: true, flow }); }
           if (url.pathname === '/api/flow') { saveFlow(root, String(body.name ?? ''), body.flow as Flow); return json(200, { ok: true }); }
           if (url.pathname === '/api/select') { selectFlow(root, String(body.name ?? 'default')); return json(200, { ok: true }); }
-          if (url.pathname === '/api/agent') { saveAgentOverride(root, String(body.name ?? ''), body as { body: string; tier: string; tools: string[] }); return json(200, { ok: true }); }
+          if (url.pathname === '/api/agent') { saveAgentOverride(root, String(body.name ?? ''), body as { body: string; tier: string; tools: string[]; effort?: string }); return json(200, { ok: true }); }
           if (url.pathname === '/api/apply') { return json(200, { ok: true, code: applyStudio(root) }); }
           return json(404, { error: 'not found' });
         } catch (error) { return json(400, { error: (error as Error).message }); }

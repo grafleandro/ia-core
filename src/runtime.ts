@@ -122,6 +122,8 @@ function agentContent(core: string, root: string, adapter: Adapter, name: string
   const tier = match[1].match(/^model:\s*\{\{(\w+)\}\}\s*$/m)?.[1];
   if (!tier || !TIERS.includes(tier as Tier)) throw new Error(`Agent template ${name} must declare model: {{strong|medium|cheap}}`);
   const model = models[adapter][tier as Tier];
+  const effort = match[1].match(/^effort:\s*(\w+)\s*$/m)?.[1];
+  // Claude Code: 'effort' (if the override set it) passes through in the frontmatter; only the model tier is resolved.
   if (adapter === 'claude') return source.replace(/^model:\s*\{\{\w+\}\}\s*$/m, `model: ${model || 'inherit'}`);
   const description = match[1].match(/^description:\s*(.*)$/m)?.[1]?.trim() ?? `IA-Core ${name} role`;
   const body = match[2].trim();
@@ -134,8 +136,8 @@ function agentContent(core: string, root: string, adapter: Adapter, name: string
     const lines = ['---', `name: ${name}`, `description: ${JSON.stringify(description)}`, 'tools:', ...tools.map((tool) => `  - ${tool}`), 'subagent: true', 'mainAgent: false', `model: ${model || 'inherit'}`, '---', '', body, ''];
     return lines.join('\n');
   }
-  // Codex custom agent: required name/description/developer_instructions; optional model (omitted → inherits the session model).
-  return `name = ${JSON.stringify(name.replaceAll('-', '_'))}\ndescription = ${JSON.stringify(description)}\n${model ? `model = ${JSON.stringify(model)}\n` : ''}developer_instructions = ${JSON.stringify(body)}\n`;
+  // Codex custom agent: required name/description/developer_instructions; optional model and model_reasoning_effort.
+  return `name = ${JSON.stringify(name.replaceAll('-', '_'))}\ndescription = ${JSON.stringify(description)}\n${model ? `model = ${JSON.stringify(model)}\n` : ''}${effort ? `model_reasoning_effort = ${JSON.stringify(effort)}\n` : ''}developer_instructions = ${JSON.stringify(body)}\n`;
 }
 
 /** The ia-core-issue SKILL.md rendered from the project's selected flow: the package default, or a custom clone under .ia-core/flows. */
