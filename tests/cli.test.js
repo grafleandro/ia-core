@@ -76,12 +76,12 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   assert.equal(managed.coreVersion, VERSION);
   assert.deepEqual(managed.adapters, ['claude']);
   assert.ok(!managed.files.some((file) => file.path === 'CLAUDE.md'), 'skipped file is not managed');
-  assert.equal(managed.files.length, AGENTS.length + 4);
+  assert.equal(managed.files.length, AGENTS.length + 4 + 2, 'runtime, CLAUDE.md, skill files, agents, Obsidian notes');
   assert.deepEqual(Object.keys(managed), ['schemaVersion', 'coreVersion', 'adapters', 'files'], 'no timestamp: the same version gives the same file on every machine');
   assert.ok(managed.files.some((file) => file.path === '.ia-core/bin/ia-core.mjs'), 'the project runtime is vendored and managed');
   assert.equal(spawnSync(process.execPath, [join(project, '.ia-core', 'bin', 'ia-core.mjs'), 'version'], { encoding: 'utf8' }).stdout.trim(), VERSION, 'the vendored runtime runs without the Core');
   assert.deepEqual([manifest.enforcement, manifest.budget, manifest.pricing], [{ mode: 'warn', exempt: [] }, { tokensPerIssue: 0 }, {}]);
-  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n');
+  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n.obsidian/workspace*.json\n');
   assert.match(output, /Claude Code hooks installed in \.claude\/settings\.json/);
   const hooks = readJson(project, '.claude', 'settings.json').hooks;
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreToolUse', 'SubagentStop', 'Stop']);
@@ -116,7 +116,7 @@ test('init --adapters antigravity installs Antigravity custom agents, sharing AG
   run(['update', project, '--adapters', 'codex']);
   const managed = readJson(project, '.ia-core', 'managed-files.json');
   assert.deepEqual(managed.adapters, ['antigravity', 'codex']);
-  assert.equal(managed.files.length, 1 + 1 + 3 + AGENTS.length * 2, 'runtime, AGENTS.md, skill files, agents of both tools');
+  assert.equal(managed.files.length, 1 + 1 + 3 + AGENTS.length * 2 + 2, 'runtime, AGENTS.md, skill files, agents of both tools, Obsidian notes');
   assert.match(run(['init', join(project, '..', 'all-adapters'), '--adapters', 'all']), /adapters: claude, codex, antigravity/);
 }));
 
@@ -404,7 +404,7 @@ test('check updates an outdated project by itself, asks for a restart, and never
   const output = run(['check', project], 6);
   assert.match(output, /outdated \(installed 0\.1\.0[\s\S]*updating this project\.[\s\S]*Updated IA-Core 0\.1\.0 -> [\s\S]*up to date[\s\S]*Restart the session/);
   assert.deepEqual(readJson(project, '.ia-core', 'config.json'), { coreVersion: VERSION, issuesDirectory: '.ia-core/issues' }, 'the old checkout path is dropped');
-  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n', 'update logs and backups stay on the machine');
+  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n.obsidian/workspace*.json\n', 'update logs and backups stay on the machine');
   assert.match(run(['check', project]), /^IA-Core: up to date/, 'the next run goes straight on');
 
   // Two developers updating to the same version must not produce a git conflict.

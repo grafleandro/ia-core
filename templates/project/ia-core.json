@@ -10,14 +10,38 @@
     "build": "npm run build"
   },
   "models": {
-    "claude": { "strong": "opus", "medium": "sonnet", "cheap": "haiku" },
-    "codex": { "strong": "gpt-6-astra", "medium": "gpt-6.1-sol", "cheap": "gpt-6-luna" },
-    "antigravity": { "strong": "pro", "medium": "", "cheap": "flash" }
+    "claude": {
+      "strong": "opus",
+      "medium": "sonnet",
+      "cheap": "haiku"
+    },
+    "codex": {
+      "strong": "gpt-6-astra",
+      "medium": "gpt-6.1-sol",
+      "cheap": "gpt-6-luna"
+    },
+    "antigravity": {
+      "strong": "pro",
+      "medium": "",
+      "cheap": "flash"
+    }
   },
-  "api": { "openapi": "openapi.yaml" },
-  "git": { "commitPerTask": false },
+  "api": {
+    "openapi": "openapi.yaml"
+  },
+  "git": {
+    "commitPerTask": false
+  },
   "flow": "default",
-  "enforcement": { "mode": "warn", "exempt": [] },
-  "budget": { "tokensPerIssue": 0 },
-  "pricing": {}
+  "enforcement": {
+    "mode": "warn",
+    "exempt": []
+  },
+  "budget": {
+    "tokensPerIssue": 0
+  },
+  "pricing": {},
+  "components": {
+    "obsidian": true
+  }
 }

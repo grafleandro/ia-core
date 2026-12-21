@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.6.0 — não publicado
+
+O Studio vira um editor de fluxo aberto, no estilo do harness da Ágata: você desenha o pipeline arrastando e ligando blocos, e o `/ia-core-issue` segue o que foi desenhado. O Studio não executa nada; continua sendo o `/ia-core-issue` que roda.
+
+### Added
+- **Fluxo aberto (grafo).** Um fluxo clonado ou novo é um grafo em `.ia-core/flows/<nome>.json`: blocos Início (preflight fixo), Agente, Aprovação humana e Fim (handoff fixo), ligados por resultados. Cada agente tem até 5 resultados (o primeiro é o caminho normal, ex.: `ok`, `bloqueado`) e uma saída opcional `limite`. Vários destinos no mesmo resultado = passos em paralelo; um passo com várias entradas espera todas as que rodaram. Voltar a um passo anterior = ciclo de remediação (de uma aprovação, revisão `-v2`).
+- **`SKILL.md` gerado do grafo** (`templates/flows/graph.template.md` + `renderGraphSkill`): passos numerados, para onde cada resultado vai, paralelismo, junções, condição, limites e arquivo de execução de cada passo. O preflight, o handoff, a remediação e as regras de token continuam os textos curados. O default continua com o `SKILL.md` curado, sem mudança.
+- **Editor visual** (`ia-core studio`): arrastar blocos, ligar resultados arrastando a saída ● até outro bloco, adicionar e remover blocos e ligações, painel de validação (clique leva ao bloco), prévia do `SKILL.md` que será instalado e **Usar no /ia-core-issue** (seleciona + gera os arquivos).
+- **Agente completo no bloco:** agente (escolher ou criar um novo), perfil (vira a `description`), tier, modelo específico por ferramenta (`model-claude`/`model-codex`/`model-antigravity`, opcional), prompt com contador (ideal 800–1.600, máx. 4.000 caracteres), ferramentas e esforço. Agentes novos são instalados para Claude Code, Codex e Antigravity.
+- **Limites por passo:** tokens por chamada, chamadas por issue e linhas por resposta. Vão para o `SKILL.md` e para `.ia-core/flow-limits.json`; o `ia-core usage --issue` acusa o estouro (exit 5) e o fluxo segue a saída `limite` ou para em `needs-human-decision`.
+- **Validação** (`validateFlow`): um Início e ao menos um Fim, tudo alcançável, caminho até o Fim de todo bloco, resultado normal ligado, aprovação com `aprovado`, sem loop no caminho normal, agente existente, prompt no limite, arquivos de execução sem repetição.
+- **Pulo por resultado:** um resultado extra ligado a um passo mais adiante pula os passos do meio (ex.: o Tester devolve `sem-design` e vai direto para os Implementers). A validação avisa quando um pulo deixa um agente que edita arquivos (ferramenta `Edit`) alcançável sem passar por nenhuma aprovação humana, porque o hook só libera edição do produto depois do `aprovado`.
+- **Skills no agente:** no Studio, cada agente pode receber skills (ex.: `skill-creator` no arquiteto). O prompt gerado lista cada skill com o caminho, para o agente ler só quando a tarefa pede: a skill só custa token quando é usada. No Claude Code não se usa o `skills:` do subagente, porque ele pré-carrega a skill inteira. Uma skill que não está no projeto é procurada nesta máquina (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, plugins do Claude Code), e o Studio oferece instalá-la em `.claude/skills` e `.agents/skills`, para ela ir junto com o repositório. Não instalada, ela fica fora do prompt e a validação avisa: o agente segue com o que tem.
+- **Seu fluxo é seu: a atualização nunca muda nem perde um fluxo que você montou.** O IA-Core só controla o default.
+  - Cada fluxo guarda de qual default foi clonado (`basedOn`), e a cópia desse default fica em `.ia-core/flows/.defaults/<versão>.json`. No Studio, a seção **Origem** lista o que o default ganhou ou perdeu desde o clone, e **Ver o padrão da X** abre o default antigo só para consulta (dá para cloná-lo).
+  - **Histórico** em `.ia-core/flows/.history/<nome>/`: a versão de antes de cada sessão de edição, de cada restauração e de cada exclusão (até 30 por fluxo). No Studio, **Restaurar** volta uma versão e **Fluxos excluídos → Recuperar** traz de volta um fluxo apagado. Tudo em JSON versionado com o projeto, sem dependência nova.
+  - Se o arquivo do fluxo selecionado sumir, o `update` o restaura do histórico.
+- **Componente Obsidian (ligado por padrão):** `.ia-core` vira um vault do Obsidian, com a nota `IA-Core.md` e a visão `IA-Core.base` dos issues (aguardando você, em andamento, todas), montada do frontmatter dos records. Desliga com `"components": { "obsidian": false }` no `ia-core.json` ou no Studio. Projetos existentes ganham o componente no próximo `update`; essas notas não pedem reinício da sessão.
+
+### Changed
+- O fluxo selecionado é sempre o executado: `check` compara os arquivos com o fluxo e regenera quando ele mudou (exit 6, reiniciar a sessão). Um fluxo com erro não pode ser selecionado.
+- Nunca mais se troca o fluxo da pessoa pelo default sem avisar. Se o fluxo selecionado sumir ou ficar com erro (por exemplo, porque uma versão nova valida mais), o `check` e o `update` mantêm o último `SKILL.md` gerado dele e avisam (`WARNING`); o Studio recusa o **Aplicar** e mostra o motivo.
+- O servidor do Studio recusa escrita vinda de outra origem e corpo que não seja JSON.
+- O schema do `ia-core.json` passa a aceitar `flow` (faltava desde a 0.5.0) e `components`.
+- Fluxos clonados na 0.5.0 (lista de passos) eram desenhados a partir do default instalado e mudavam a cada atualização. O `update` agora os congela como fluxo aberto (o arquivo antigo fica no histórico); o `SKILL.md` deles passa a ser gerado do desenho.
+
 ## 0.5.0 — não publicado
 
 ### Added

@@ -6,21 +6,324 @@
     "maxRemediation": 3,
     "blocking": "unmet criterion, failing required check, regression or data-integrity risk, critical/high security finding, out-of-scope change, weakened or skipped test"
   },
-  "runFileOrder": ["01-architect", "02-tester-write", "03-designer", "04-implementer-<group>", "05-security", "06-reviewer", "07-tester-run"],
+  "runFileOrder": [
+    "01-architect",
+    "02-tester-write",
+    "03-designer",
+    "04-implementer-<group>",
+    "05-security",
+    "06-reviewer",
+    "07-tester-run"
+  ],
   "steps": [
-    { "id": "preflight", "n": "0", "title": "Preflight", "kind": "system" },
-    { "id": "architect", "n": "1", "title": "Architect", "kind": "agent", "agent": "ia-architect", "tier": "strong", "blocking": true, "runFile": "01-architect" },
-    { "id": "approval", "n": "2", "title": "Human plan approval", "kind": "gate", "gate": "human", "note": "the only gate" },
-    { "id": "tests-design", "n": "3", "title": "Tests and design", "kind": "parallel", "parallel": [
-      { "id": "tester-write", "title": "Tester (write)", "kind": "agent", "agent": "ia-tester", "mode": "write", "tier": "medium", "runFile": "02-tester-write" },
-      { "id": "designer", "title": "Designer", "kind": "agent", "agent": "ia-designer", "tier": "cheap", "condition": "design=yes", "runFile": "03-designer" }
-    ] },
-    { "id": "implementers", "n": "4", "title": "Implementers", "kind": "agent", "agent": "ia-implementer", "tier": "cheap", "parallelN": true, "runFile": "04-implementer-<group>" },
-    { "id": "review-chain", "n": "5-7", "title": "Security -> Review -> Verification", "kind": "sequence", "sequence": [
-      { "id": "security", "title": "Security", "kind": "agent", "agent": "ia-security", "tier": "medium", "runFile": "05-security" },
-      { "id": "reviewer", "title": "Review", "kind": "agent", "agent": "ia-reviewer", "tier": "medium", "runFile": "06-reviewer" },
-      { "id": "verify", "title": "Verification", "kind": "agent", "agent": "ia-tester", "mode": "run", "tier": "medium", "runFile": "07-tester-run" }
-    ] },
-    { "id": "handoff", "n": "8", "title": "Handoff", "kind": "system" }
-  ]
+    {
+      "id": "preflight",
+      "n": "0",
+      "title": "Preflight",
+      "kind": "system"
+    },
+    {
+      "id": "architect",
+      "n": "1",
+      "title": "Architect",
+      "kind": "agent",
+      "agent": "ia-architect",
+      "tier": "strong",
+      "blocking": true,
+      "runFile": "01-architect"
+    },
+    {
+      "id": "approval",
+      "n": "2",
+      "title": "Human plan approval",
+      "kind": "gate",
+      "gate": "human",
+      "note": "the only gate"
+    },
+    {
+      "id": "tests-design",
+      "n": "3",
+      "title": "Tests and design",
+      "kind": "parallel",
+      "parallel": [
+        {
+          "id": "tester-write",
+          "title": "Tester (write)",
+          "kind": "agent",
+          "agent": "ia-tester",
+          "mode": "write",
+          "tier": "medium",
+          "runFile": "02-tester-write"
+        },
+        {
+          "id": "designer",
+          "title": "Designer",
+          "kind": "agent",
+          "agent": "ia-designer",
+          "tier": "cheap",
+          "condition": "design=yes",
+          "runFile": "03-designer"
+        }
+      ]
+    },
+    {
+      "id": "implementers",
+      "n": "4",
+      "title": "Implementers",
+      "kind": "agent",
+      "agent": "ia-implementer",
+      "tier": "cheap",
+      "parallelN": true,
+      "runFile": "04-implementer-<group>"
+    },
+    {
+      "id": "review-chain",
+      "n": "5-7",
+      "title": "Security -> Review -> Verification",
+      "kind": "sequence",
+      "sequence": [
+        {
+          "id": "security",
+          "title": "Security",
+          "kind": "agent",
+          "agent": "ia-security",
+          "tier": "medium",
+          "runFile": "05-security"
+        },
+        {
+          "id": "reviewer",
+          "title": "Review",
+          "kind": "agent",
+          "agent": "ia-reviewer",
+          "tier": "medium",
+          "runFile": "06-reviewer"
+        },
+        {
+          "id": "verify",
+          "title": "Verification",
+          "kind": "agent",
+          "agent": "ia-tester",
+          "mode": "run",
+          "tier": "medium",
+          "runFile": "07-tester-run"
+        }
+      ]
+    },
+    {
+      "id": "handoff",
+      "n": "8",
+      "title": "Handoff",
+      "kind": "system"
+    }
+  ],
+  "graph": {
+    "nodes": [
+      {
+        "id": "start",
+        "type": "start",
+        "title": "Preflight",
+        "x": 330,
+        "y": 30
+      },
+      {
+        "id": "architect",
+        "type": "agent",
+        "title": "Architect",
+        "agent": "ia-architect",
+        "runFile": "01-architect",
+        "outcomes": [
+          "ok"
+        ],
+        "x": 330,
+        "y": 150,
+        "instructions": "Invoke `ia-architect` with the request text and the issue ID. Write its output into the record: Decisões, Plano (tasks with disjoint files), Critérios de aceite, `design`/`api` flags, Riscos.\n\nBranch: if the project is a git repo with a clean worktree and a local `main`, create `issue/<ID>` from it (no pull, no remote). Otherwise set `branch: none` and continue — git is optional."
+      },
+      {
+        "id": "approval",
+        "type": "approval",
+        "title": "Human plan approval",
+        "x": 330,
+        "y": 280,
+        "instructions": "Set `status: awaiting-plan-approval`, `phase: plan-approval`. Show the plan to the human. Wait for explicit approval; record it under Decisões with the date, then set `status: in-progress` — product files cannot be edited before that. Revise on request and ask again. After approval there are no more approval stops."
+      },
+      {
+        "id": "tester-write",
+        "type": "agent",
+        "title": "Tester (write)",
+        "agent": "ia-tester",
+        "mode": "write",
+        "runFile": "02-tester-write",
+        "outcomes": [
+          "ok"
+        ],
+        "x": 180,
+        "y": 420,
+        "instructions": "Pass the acceptance criteria and the tasks. It returns one failing test per criterion with the red run as proof. Record the `CA → test` mapping."
+      },
+      {
+        "id": "designer",
+        "type": "agent",
+        "title": "Designer",
+        "agent": "ia-designer",
+        "runFile": "03-designer",
+        "condition": "`design: yes`",
+        "outcomes": [
+          "ok"
+        ],
+        "x": 480,
+        "y": 420,
+        "instructions": "Pass the request, the plan, and the ID. It writes `.ia-core/issues/<ID>.design.md`."
+      },
+      {
+        "id": "implementers",
+        "type": "agent",
+        "title": "Implementers",
+        "agent": "ia-implementer",
+        "runFile": "04-implementer",
+        "parallel": true,
+        "outcomes": [
+          "ok"
+        ],
+        "x": 330,
+        "y": 560,
+        "instructions": "Pass each implementer only: its tasks, the failing tests for them, the flags, the design file path if any. Each returns red→green proof per task. Tick the task checkboxes in Plano as they complete; record blocked tasks with the reason.\n\nThen run `ia-core usage --issue <ID>`. Exit 5 = over the token budget: set `status: needs-human-decision`, report the printed line, stop."
+      },
+      {
+        "id": "security",
+        "type": "agent",
+        "title": "Security",
+        "agent": "ia-security",
+        "runFile": "05-security",
+        "outcomes": [
+          "ok",
+          "bloqueado"
+        ],
+        "x": 330,
+        "y": 690,
+        "instructions": "Pass the changed files. Record findings in Achados."
+      },
+      {
+        "id": "reviewer",
+        "type": "agent",
+        "title": "Review",
+        "agent": "ia-reviewer",
+        "runFile": "06-reviewer",
+        "outcomes": [
+          "ok",
+          "bloqueado"
+        ],
+        "x": 330,
+        "y": 820,
+        "instructions": "Pass the diff + record + `reference/definition-of-done.md`. Record findings in Achados."
+      },
+      {
+        "id": "verify",
+        "type": "agent",
+        "title": "Verification",
+        "agent": "ia-tester",
+        "mode": "run",
+        "runFile": "07-tester-run",
+        "outcomes": [
+          "ok",
+          "bloqueado"
+        ],
+        "x": 330,
+        "y": 950,
+        "instructions": "It executes the defined `commands` and maps CA → test → result. Record in Verificação."
+      },
+      {
+        "id": "end",
+        "type": "end",
+        "title": "Handoff",
+        "x": 330,
+        "y": 1080
+      }
+    ],
+    "edges": [
+      {
+        "id": "e1",
+        "from": "start",
+        "outcome": "next",
+        "to": "architect"
+      },
+      {
+        "id": "e2",
+        "from": "architect",
+        "outcome": "ok",
+        "to": "approval"
+      },
+      {
+        "id": "e3",
+        "from": "approval",
+        "outcome": "aprovado",
+        "to": "tester-write"
+      },
+      {
+        "id": "e4",
+        "from": "approval",
+        "outcome": "aprovado",
+        "to": "designer"
+      },
+      {
+        "id": "e5",
+        "from": "approval",
+        "outcome": "devolvido",
+        "to": "architect"
+      },
+      {
+        "id": "e6",
+        "from": "tester-write",
+        "outcome": "ok",
+        "to": "implementers"
+      },
+      {
+        "id": "e7",
+        "from": "designer",
+        "outcome": "ok",
+        "to": "implementers"
+      },
+      {
+        "id": "e8",
+        "from": "implementers",
+        "outcome": "ok",
+        "to": "security"
+      },
+      {
+        "id": "e9",
+        "from": "security",
+        "outcome": "ok",
+        "to": "reviewer"
+      },
+      {
+        "id": "e10",
+        "from": "security",
+        "outcome": "bloqueado",
+        "to": "implementers"
+      },
+      {
+        "id": "e11",
+        "from": "reviewer",
+        "outcome": "ok",
+        "to": "verify"
+      },
+      {
+        "id": "e12",
+        "from": "reviewer",
+        "outcome": "bloqueado",
+        "to": "implementers"
+      },
+      {
+        "id": "e13",
+        "from": "verify",
+        "outcome": "ok",
+        "to": "end"
+      },
+      {
+        "id": "e14",
+        "from": "verify",
+        "outcome": "bloqueado",
+        "to": "implementers"
+      }
+    ]
+  }
 }

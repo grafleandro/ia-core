@@ -58,6 +58,13 @@
       "type": "object",
       "description": "USD per million tokens, keyed by a fragment of the model name (the longest matching key wins).",
       "additionalProperties": { "$ref": "#/$defs/price" }
+    },
+    "flow": { "type": "string", "minLength": 1, "description": "The flow /ia-core-issue follows: \"default\", or the name of a flow under .ia-core/flows drawn in ia-core studio." },
+    "components": {
+      "type": "object",
+      "description": "Optional components; a missing switch means on.",
+      "properties": { "obsidian": { "type": "boolean", "description": "Make .ia-core an Obsidian vault: a home note and a Bases view of the issue records (.ia-core/IA-Core.md, IA-Core.base)." } },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false,

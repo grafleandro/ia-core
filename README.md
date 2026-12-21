@@ -22,6 +22,24 @@ Model tiers: `ia-core.json.models` maps `strong`/`medium`/`cheap` to a model per
 
 Token practices built in: agents get only their inputs, answer in fixed formats with line limits, the skill uses progressive disclosure (`reference/` files load only when needed), quality gates are shell commands (`ia-core.json.commands`) instead of prompt text, and the record is a summary — never pasted agent output. Traceability costs the orchestrator one line per call: each agent saves its own full report to `.ia-core/runs/<ID>/`.
 
+## Studio: draw your own pipeline
+
+```sh
+ia-core studio .                   # local editor on http://127.0.0.1:4517
+```
+
+The default pipeline above is read-only. Clone it (or start empty) and draw your own: drag blocks, link each result of a step to the next block, set per step the agent, its profile, tier or a model per tool, prompt (counter: ideal 800–1,600 characters, max 4,000), tools, effort, and limits (tokens per call, calls per issue, lines per answer). **Use in /ia-core-issue** selects the flow and generates the skill and agents from it. The studio never runs anything: `/ia-core-issue` runs, following the selected flow, and every run's `ia-core check` regenerates the files when the flow changed. A flow with errors cannot be selected.
+
+**Jumps.** A step can have up to five results; linking an extra result to a later block skips the steps in between (e.g. implementers return `so-texto` and go straight to review). The validator warns when a jump lets an agent that edits files (has `Edit`) run without passing any human approval, because the hook only allows product edits after `aprovado`.
+
+**Your flows are yours.** An update never changes or loses a flow someone built; IA-Core only controls the default. A clone remembers the default it came from (`basedOn`, with a copy in `.ia-core/flows/.defaults/`), and the studio's **Origem** section lists what the default changed since, so you bring over what you want by hand. Every editing session, restore and delete keeps the earlier version in `.ia-core/flows/.history/<name>/` (up to 30 per flow): **Restaurar** in the studio puts one back, and **Fluxos excluídos → Recuperar** brings back a deleted flow. If the selected flow goes missing or becomes invalid, `check` and `update` keep its last generated `SKILL.md` and warn, instead of running the default in its place.
+
+**Skills on an agent.** Give an agent skills (e.g. `skill-creator` on the architect). Its prompt then lists each skill with its path, to read only when the task needs it, so a skill costs tokens only when used. A skill must be in the project for every tool to see it: the studio finds it on this machine (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, Claude Code plugins) and offers to copy it to `.claude/skills` and `.agents/skills`, where it goes with the repository. A skill not installed is left out of the prompt, with a warning: the agent works with what it has.
+
+## Obsidian (default component)
+
+`.ia-core` is an Obsidian vault: open the folder in Obsidian to browse records, run files and flows. `.ia-core/IA-Core.md` is the home note, and `.ia-core/IA-Core.base` is a Bases view of the issues (waiting for you, in progress, all) built from the records' frontmatter. Both are managed. `.ia-core/.obsidian/app.json` is written once to hide IA-Core's machinery and is then yours; Obsidian's workspace files are git-ignored. Switch it off with `"components": { "obsidian": false }` in `ia-core.json` (or in the studio), then `update`.
+
 ## Governance (0.3)
 
 Everything here is done by scripts and hooks, so it costs no tokens.
@@ -86,7 +104,12 @@ The last four also run inside a project without the CLI installed: `node .ia-cor
 | `CLAUDE.md` / `AGENTS.md` | IA-Core | Points the tool at the skill |
 | `.claude/agents/ia-*.md` (or `.codex/agents/*.toml`, `.agents/agents/ia-*.md`) | IA-Core | Six specialists: architect, tester, designer, implementer, security, reviewer |
 | `.claude/skills/ia-core-issue/` (or `.agents/skills/…`) | IA-Core | The pipeline + `reference/issue-record.md` + `reference/definition-of-done.md` |
-| `ia-core.json` | project | Commands, model tiers, OpenAPI path, git policy |
+| `ia-core.json` | project | Commands, model tiers, OpenAPI path, git policy, selected `flow` |
+| `.ia-core/flows/<name>.json`, `.ia-core/agents/<name>.md` | project (versioned) | Flows and agents drawn in `ia-core studio`; kept by `update` |
+| `.ia-core/flows/.history/`, `.ia-core/flows/.defaults/` | project (versioned) | Earlier versions of each flow, and the default each flow was cloned from |
+| `.ia-core/flow-limits.json` | IA-Core (versioned) | Step limits of the selected flow, read by `ia-core usage` |
+| `.ia-core/IA-Core.md`, `.ia-core/IA-Core.base` | IA-Core (versioned) | Obsidian home note and issues view (component `obsidian`, on by default) |
+| `.claude/skills/<name>`, `.agents/skills/<name>` | Project (versioned) | Skills given to agents in the studio, copied into the project |
 | `.ia-core/issues/<ID>.md` | project (versioned) | The record: request, decisions, plan, criteria → evidence, verification, findings, history of agent calls, handoff |
 | `.ia-core/runs/<ID>/NN-<agent>.md` | project (versioned) | Full report of each agent call, written by the agent; indexed by the record's Histórico |
 | `.ia-core/runs/<ID>/usage.jsonl` | hooks (versioned) | Tokens per agent call and per session, appended by the hooks (Claude Code) |

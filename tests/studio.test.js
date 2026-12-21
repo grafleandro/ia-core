@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -72,4 +72,245 @@ test('an agent effort override renders for Claude and Codex and is ignored by An
 
 test('an invalid effort value is refused', () => project((root) => {
   assert.throws(() => studio.saveAgentOverride(root, 'ia-architect', { body: 'x', tier: 'strong', tools: [], effort: 'ultra' }), /esforço inválido/);
+}));
+
+// ---------------------------------------------------------------- open flows
+const { limitViolations } = await import(pathToFileURL(resolve('dist/project.mjs')).href);
+const { checkWorkspace } = await import(pathToFileURL(resolve('dist/runtime.js')).href);
+const quiet = (fn) => { const log = console.log; const err = console.error; console.log = () => {}; console.error = () => {}; try { return fn(); } finally { console.log = log; console.error = err; } };
+
+test('a clone is an open flow (graph) and /ia-core-issue gets the SKILL.md generated from it', () => project((root) => {
+  const flow = studio.cloneFlow(root, 'meu-fluxo');
+  assert.ok(Array.isArray(flow.nodes) && Array.isArray(flow.edges), 'clone is a graph');
+  const reviewer = flow.nodes.find((node) => node.id === 'reviewer');
+  reviewer.title = 'Revisão do tech lead';
+  assert.deepEqual(studio.saveFlow(root, 'meu-fluxo', flow).filter((issue) => issue.level === 'error'), []);
+  studio.selectFlow(root, 'meu-fluxo');
+  quiet(() => studio.applyStudio(root));
+  const skill = read(root, '.claude', 'skills', 'ia-core-issue', 'SKILL.md');
+  assert.match(skill, /flow "meu-fluxo"/);
+  assert.match(skill, /## 7\. Revisão do tech lead/);
+  assert.equal(studio.previewSkill(root, 'meu-fluxo').skill, skill, 'the preview is what gets installed');
+}));
+
+test('a flow with errors cannot be selected; a selected one that broke keeps its last SKILL.md, never the default', () => project((root) => {
+  const flow = studio.cloneFlow(root, 'quebrado');
+  flow.nodes.find((node) => node.id === 'security').title = 'Segurança do time';
+  studio.saveFlow(root, 'quebrado', flow);
+  studio.selectFlow(root, 'quebrado');
+  quiet(() => studio.applyStudio(root));
+  const skillPath = join(root, '.claude', 'skills', 'ia-core-issue', 'SKILL.md');
+  const good = read(skillPath);
+  assert.match(good, /Segurança do time/);
+  flow.edges = flow.edges.filter((edge) => edge.from !== 'start');
+  studio.saveFlow(root, 'quebrado', flow);
+  assert.throws(() => studio.selectFlow(root, 'quebrado'), /erro/);
+  assert.throws(() => quiet(() => studio.applyStudio(root)), /has errors/, 'the studio tells the human right away');
+  const lines = []; const log = console.log; console.log = (line) => lines.push(String(line));
+  try { assert.equal(checkWorkspace(root, false), 0, 'the pipeline still runs, on the last good rendering'); } finally { console.log = log; }
+  assert.match(lines.join('\n'), /WARNING — the selected flow "quebrado" has errors/);
+  assert.equal(read(skillPath), good, 'SKILL.md of the human flow kept, not replaced by the default');
+  assert.equal(quiet(() => updateWorkspace(root)), 0, 'an update does not fail either');
+  assert.equal(read(skillPath), good);
+}));
+
+test('an update never changes a flow someone built; the studio shows what the default changed since the clone', () => project((root) => {
+  const flow = studio.cloneDefault(root, 'do-time');
+  const version = JSON.parse(read(root, 'ia-core.json')).coreVersion;
+  assert.equal(flow.basedOn, version, 'the clone remembers the default it came from');
+  assert.ok(existsSync(join(root, '.ia-core', 'flows', '.defaults', `${version}.json`)), 'and a copy of that default');
+  flow.nodes = flow.nodes.filter((node) => node.id !== 'designer');
+  flow.edges = flow.edges.filter((edge) => edge.from !== 'designer' && edge.to !== 'designer');
+  studio.saveFlow(root, 'do-time', flow);
+  studio.selectFlow(root, 'do-time');
+  quiet(() => studio.applyStudio(root));
+  const before = read(root, '.ia-core', 'flows', 'do-time.json');
+  quiet(() => updateWorkspace(root));
+  assert.equal(read(root, '.ia-core', 'flows', 'do-time.json'), before, 'update leaves the flow as it was');
+  assert.equal(JSON.parse(before).basedOn, version, 'saving keeps the origin');
+
+  // Pretend the clone came from an older default that had no designer step: the studio lists what the default gained since.
+  const old = JSON.parse(read(root, '.ia-core', 'flows', '.defaults', `${version}.json`));
+  old.nodes = old.nodes.filter((node) => node.id !== 'designer');
+  old.edges = old.edges.filter((edge) => edge.from !== 'designer' && edge.to !== 'designer');
+  writeFileSync(join(root, '.ia-core', 'flows', '.defaults', '0.0.1.json'), JSON.stringify(old));
+  writeFileSync(join(root, '.ia-core', 'flows', 'do-time.json'), JSON.stringify({ ...JSON.parse(before), basedOn: '0.0.1' }));
+  const state = studio.studioState(root);
+  const mine = state.flows.find((f) => f.name === 'do-time');
+  assert.equal(mine.base.version, '0.0.1');
+  assert.ok(mine.base.changes.some((line) => /^\+ bloco .*ia-designer/.test(line)), mine.base.changes.join('\n'));
+  assert.ok(state.flows.some((f) => f.name === 'default@0.0.1' && f.readOnly && f.baseline), 'the old default can be opened read-only');
+  assert.throws(() => studio.selectFlow(root, 'default@0.0.1'), /clone/);
+  assert.equal(studio.cloneFlow(root, 'de-antes', 'default@0.0.1').basedOn, '0.0.1');
+}));
+
+test('every editing session, delete and restore keeps the earlier version, and a deleted flow comes back', () => project((root) => {
+  const flow = studio.cloneDefault(root, 'hist');
+  flow.description = 'primeira';
+  studio.saveFlow(root, 'hist', flow);
+  flow.description = 'segunda';
+  studio.saveFlow(root, 'hist', flow);
+  const history = studio.studioState(root).flows.find((f) => f.name === 'hist').history;
+  assert.equal(history.length, 1, 'autosave keeps one version per editing session');
+  assert.equal(history[0].reason, 'save');
+  studio.restoreFlowVersion(root, 'hist', history[0].id);
+  assert.equal(JSON.parse(read(root, '.ia-core', 'flows', 'hist.json')).description, '', 'the clone as it was before the session');
+  studio.deleteFlow(root, 'hist');
+  assert.deepEqual(studio.studioState(root).deleted.map((d) => d.name), ['hist']);
+  studio.restoreFlowVersion(root, 'hist');
+  assert.equal(JSON.parse(read(root, '.ia-core', 'flows', 'hist.json')).description, '', 'back as it was when deleted');
+  assert.deepEqual(studio.studioState(root).deleted, []);
+}));
+
+test('a selected flow that went missing is restored from its history, and without history the default is never run in its place', () => project((root) => {
+  const flow = studio.cloneDefault(root, 'sumiu');
+  flow.nodes.find((node) => node.id === 'security').title = 'Segurança do time';
+  studio.saveFlow(root, 'sumiu', flow);
+  studio.selectFlow(root, 'sumiu');
+  quiet(() => studio.applyStudio(root));
+  const skillPath = join(root, '.claude', 'skills', 'ia-core-issue', 'SKILL.md');
+  const good = read(skillPath);
+  studio.saveFlow(root, 'sumiu', flow); // same content: no snapshot
+  rmSync(join(root, '.ia-core', 'flows', '.history'), { recursive: true, force: true });
+  rmSync(join(root, '.ia-core', 'flows', 'sumiu.json'));
+  assert.equal(quiet(() => checkWorkspace(root, false)), 0);
+  assert.equal(read(skillPath), good, 'no silent switch to the default');
+  // With a history, update puts the file back.
+  writeFileSync(join(root, '.ia-core', 'flows', 'sumiu.json'), JSON.stringify(flow));
+  studio.deleteFlow(root, 'sumiu'); // snapshot + switches the selection to default
+  const config = JSON.parse(read(root, 'ia-core.json')); config.flow = 'sumiu'; writeFileSync(join(root, 'ia-core.json'), JSON.stringify(config));
+  quiet(() => updateWorkspace(root));
+  assert.ok(existsSync(join(root, '.ia-core', 'flows', 'sumiu.json')), 'restored from history');
+  assert.match(read(skillPath), /Segurança do time/);
+}));
+
+test('a 0.5.0 clone is frozen into an open flow on update, so later defaults no longer change it', () => project((root) => {
+  mkdirSync(join(root, '.ia-core', 'flows'), { recursive: true });
+  const v1 = { name: 'antigo', loop: { maxRemediation: 2, blocking: 'x' }, pipelineSummary: 'p', steps: [] };
+  writeFileSync(join(root, '.ia-core', 'flows', 'antigo.json'), JSON.stringify(v1));
+  quiet(() => updateWorkspace(root));
+  const frozen = JSON.parse(read(root, '.ia-core', 'flows', 'antigo.json'));
+  assert.equal(frozen.version, 2);
+  assert.ok(frozen.nodes.length > 2 && frozen.edges.length > 2, 'drawn from the default installed now');
+  assert.equal(frozen.loop.maxRemediation, 2, 'its own settings kept');
+  assert.ok(frozen.basedOn);
+  assert.equal(studio.studioState(root).flows.find((f) => f.name === 'antigo').history[0].reason, 'v1', 'the 0.5.0 file is in the history');
+}));
+
+test('editing the selected flow makes check report the project outdated, so the next run follows it', () => project((root) => {
+  const flow = studio.cloneFlow(root, 'vivo');
+  studio.selectFlow(root, 'vivo');
+  quiet(() => studio.applyStudio(root));
+  assert.equal(quiet(() => checkWorkspace(root, false)), 0);
+  flow.nodes.find((node) => node.id === 'security').title = 'Segurança';
+  studio.saveFlow(root, 'vivo', flow);
+  assert.equal(quiet(() => checkWorkspace(root, false)), 3, 'outdated until applied');
+}));
+
+test('a new agent from the studio is installed for every tool, with a model pinned per tool', () => project((root) => {
+  quiet(() => updateWorkspace(root, 'all'));
+  studio.saveAgentOverride(root, 'ia-dba', { description: 'Revisa migrações e consultas de banco.', tier: 'medium', tools: ['Read', 'Grep'], body: 'Você é o DBA. Revise migrações e índices.', models: { claude: 'claude-sonnet-5-5', codex: 'gpt-6-luna' } });
+  const flow = studio.cloneFlow(root, 'com-dba');
+  flow.nodes.push({ id: 'dba', type: 'agent', title: 'DBA', agent: 'ia-dba', outcomes: ['ok', 'bloqueado'], x: 600, y: 760 });
+  flow.edges = flow.edges.map((edge) => edge.from === 'reviewer' && edge.outcome === 'ok' ? { ...edge, to: 'dba' } : edge);
+  flow.edges.push({ id: 'd1', from: 'dba', outcome: 'ok', to: 'verify' }, { id: 'd2', from: 'dba', outcome: 'bloqueado', to: 'implementers' });
+  assert.deepEqual(studio.saveFlow(root, 'com-dba', flow).filter((issue) => issue.level === 'error'), []);
+  studio.selectFlow(root, 'com-dba');
+  quiet(() => studio.applyStudio(root));
+  const claude = read(root, '.claude', 'agents', 'ia-dba.md');
+  assert.match(claude, /^model: claude-sonnet-5-5$/m);
+  assert.doesNotMatch(claude, /^model-/m, 'pins are resolved, not passed through');
+  assert.match(read(root, '.codex', 'agents', 'ia_dba.toml'), /model = "gpt-6-luna"/);
+  assert.match(read(root, '.agents', 'agents', 'ia-dba.md'), /^model: inherit$/m, 'antigravity: medium tier inherits');
+  assert.match(read(root, '.claude', 'skills', 'ia-core-issue', 'SKILL.md'), /Agent `ia-dba` · run file `08-dba`/);
+  assert.throws(() => studio.resetAgent(root, 'ia-dba'), /usado em: com-dba/);
+}));
+
+test('step limits drawn in the studio are enforced by ia-core usage', () => project((root) => {
+  const flow = studio.cloneFlow(root, 'limitado');
+  flow.nodes.find((node) => node.id === 'reviewer').limits = { maxTokens: 1000, maxCalls: 1 };
+  studio.saveFlow(root, 'limitado', flow);
+  studio.selectFlow(root, 'limitado');
+  quiet(() => studio.applyStudio(root));
+  const limits = JSON.parse(read(root, '.ia-core', 'flow-limits.json'));
+  assert.deepEqual(limits.steps, [{ run: '06-reviewer', title: 'Review', maxTokens: 1000, maxCalls: 1 }]);
+  const row = (run, tokens) => ({ key: run, run, input: tokens, output: 0, cacheWrite: 0, cacheRead: 0 });
+  assert.deepEqual(limitViolations(root, [row('06-reviewer', 900)]), []);
+  assert.deepEqual(limitViolations(root, [row('06-reviewer', 900), row('06-reviewer-c1', 1500), row('05-security', 99999)]), [
+    'Review: 2 calls, limit 1',
+    'Review: 06-reviewer-c1 used 1.5k tokens, limit 1.0k per call',
+  ]);
+}));
+
+test('the studio server refuses cross-origin writes', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'ia-core-studio-'));
+  const root = join(tmp, 'proj');
+  try {
+    initializeWorkspace(root);
+    const srv = studio.studioServer(root);
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const evil = await fetch(`http://127.0.0.1:${port}/api/select`, { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://evil.example' }, body: '{"name":"default"}' });
+    assert.equal(evil.status, 403);
+    const form = await fetch(`http://127.0.0.1:${port}/api/apply`, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: '{}' });
+    assert.equal(form.status, 415);
+    const preview = await (await fetch(`http://127.0.0.1:${port}/api/preview?name=default`)).json();
+    assert.match(preview.skill, /# IA-Core issue pipeline/);
+    await new Promise((r) => srv.close(r));
+  } finally { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('a skill on an agent: offered from this machine, installed into the project, listed in the prompt for on-demand reading', () => {
+  const home = mkdtempSync(join(tmpdir(), 'ia-core-home-'));
+  const skillDir = (...p) => { const dir = join(home, ...p); mkdirSync(dir, { recursive: true }); return dir; };
+  writeFileSync(join(skillDir('.claude', 'plugins', 'cache', 'mp', 'creator', '1.0.0', 'skills', 'skill-creator'), 'SKILL.md'), '---\nname: skill-creator\ndescription: >\n  Create new skills\n  and improve them.\n---\nBody.\n');
+  writeFileSync(join(skillDir('.claude', 'plugins', 'cache', 'mp', 'creator', '1.0.0', 'skills', 'skill-creator', 'scripts'), 'run.py'), 'print(1)\n');
+  const previous = process.env.IA_CORE_SKILLS_HOME;
+  process.env.IA_CORE_SKILLS_HOME = home;
+  try {
+    const tmp = mkdtempSync(join(tmpdir(), 'ia-core-studio-'));
+    const root = join(tmp, 'proj');
+    try {
+      initializeWorkspace(root, 'all');
+      studio.saveAgentOverride(root, 'ia-architect', { description: 'Arquiteto.', tier: 'strong', tools: ['Read', 'Grep', 'Glob', 'Write'], body: 'Você é o arquiteto.', skills: ['skill-creator', 'ghost'] });
+      const catalog = studio.studioState(root).skills;
+      const creator = catalog.find((s) => s.name === 'skill-creator');
+      assert.deepEqual([creator.inProject, creator.installable, creator.description], [false, true, 'Create new skills and improve them.']);
+      assert.deepEqual(catalog.find((s) => s.name === 'ghost'), { name: 'ghost', description: '', inProject: false, partial: false, installable: false, from: '' });
+      const flow = studio.cloneDefault(root, 'com-skill');
+      const warnings = studio.saveFlow(root, 'com-skill', flow).filter((i) => i.level === 'warning').map((i) => i.message).join('\n');
+      assert.match(warnings, /a skill skill-creator de ia-architect não está no projeto — o agente segue sem ela/);
+      assert.throws(() => studio.installSkill(root, 'ghost'), /não foi encontrada nesta máquina/);
+      assert.deepEqual(studio.installSkill(root, 'skill-creator'), ['.claude/skills/skill-creator', '.agents/skills/skill-creator']);
+      assert.ok(existsSync(join(root, '.agents', 'skills', 'skill-creator', 'scripts', 'run.py')), 'the whole skill folder is copied');
+      updateWorkspace(root);
+      const claude = read(root, '.claude', 'agents', 'ia-architect.md');
+      assert.doesNotMatch(claude, /^skills:/m, 'no preload: Claude Code would inject the whole skill');
+      assert.match(claude, /## Skills\n.*\n- `skill-creator` — Create new skills and improve them\. → `\.claude\/skills\/skill-creator\/SKILL\.md`\n$/);
+      assert.doesNotMatch(claude, /ghost/, 'a skill that is not installed is left out: the agent works with what it has');
+      assert.match(read(root, '.codex', 'agents', 'ia_architect.toml'), /\.agents\/skills\/skill-creator\/SKILL\.md/);
+      assert.match(read(root, '.agents', 'agents', 'ia-architect.md'), /\.agents\/skills\/skill-creator\/SKILL\.md/);
+      assert.throws(() => studio.saveAgentOverride(root, 'ia-architect', { description: 'x', tier: 'strong', tools: [], body: 'x', skills: ['Bad Name'] }), /skill inválida/);
+    } finally { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+  } finally {
+    if (previous === undefined) delete process.env.IA_CORE_SKILLS_HOME; else process.env.IA_CORE_SKILLS_HOME = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('Obsidian is a default component: .ia-core is a vault with a home note and a view of the issues; switching it off removes them', () => project((root) => {
+  assert.equal(JSON.parse(read(root, 'ia-core.json')).components.obsidian, true);
+  assert.match(read(root, '.ia-core', 'IA-Core.md'), /!\[\[IA-Core\.base\]\]/);
+  assert.match(read(root, '.ia-core', 'IA-Core.base'), /file\.inFolder\("issues"\)/);
+  assert.deepEqual(JSON.parse(read(root, '.ia-core', '.obsidian', 'app.json')).userIgnoreFilters.slice(0, 2), ['bin/', 'updates/']);
+  assert.match(read(root, '.ia-core', '.gitignore'), /^\.obsidian\/workspace\*\.json$/m);
+  assert.equal(studio.studioState(root).components.obsidian, true);
+  studio.setComponent(root, 'obsidian', false);
+  updateWorkspace(root);
+  assert.ok(!existsSync(join(root, '.ia-core', 'IA-Core.md')) && !existsSync(join(root, '.ia-core', 'IA-Core.base')), 'managed notes removed');
+  assert.ok(existsSync(join(root, '.ia-core', '.obsidian', 'app.json')), 'the person\'s Obsidian settings are kept');
+  studio.setComponent(root, 'obsidian', true);
+  updateWorkspace(root);
+  assert.ok(existsSync(join(root, '.ia-core', 'IA-Core.md')), 'back on');
+  assert.throws(() => studio.setComponent(root, 'notion', true), /componente desconhecido/);
 }));

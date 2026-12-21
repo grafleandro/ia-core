@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
 
 // ---------------------------------------------------------------- helpers
@@ -262,6 +262,31 @@ export function issueUsage(root: string, id: string, config: ProjectConfig): Iss
   }
   return { rows, total, tokens: totalTokens(total), unknown, cost, costs };
 }
+/**
+ * Step limits of the open flow drawn in the studio (`.ia-core/flow-limits.json`, generated with the SKILL.md).
+ * A run file belongs to a step when it is the step's stem or the stem plus a suffix (`-A`, `-v2`, `-c1`).
+ */
+type StepLimit = { run: string; title: string; maxTokens: number; maxCalls: number };
+function stepLimits(root: string): StepLimit[] {
+  const file = join(root, '.ia-core', 'flow-limits.json');
+  if (!existsSync(file)) return [];
+  try {
+    const data = JSON.parse(readFileSync(file, 'utf8')) as { steps?: unknown };
+    if (!Array.isArray(data.steps)) return [];
+    return data.steps.filter((step): step is StepLimit => isRecord(step) && typeof step.run === 'string')
+      .map((step) => ({ run: step.run, title: String(step.title ?? step.run), maxTokens: Number(step.maxTokens) || 0, maxCalls: Number(step.maxCalls) || 0 }));
+  } catch { return []; }
+}
+export function limitViolations(root: string, rows: UsageRow[]): string[] {
+  const out: string[] = [];
+  for (const limit of stepLimits(root)) {
+    const perRun = new Map<string, number>();
+    for (const row of rows) if (row.run === limit.run || row.run.startsWith(`${limit.run}-`)) perRun.set(row.run, (perRun.get(row.run) ?? 0) + totalTokens(row));
+    if (limit.maxCalls && perRun.size > limit.maxCalls) out.push(`${limit.title}: ${perRun.size} calls, limit ${limit.maxCalls}`);
+    if (limit.maxTokens) for (const [run, tokens] of perRun) if (tokens > limit.maxTokens) out.push(`${limit.title}: ${run} used ${compact(tokens)} tokens, limit ${compact(limit.maxTokens)} per call`);
+  }
+  return out;
+}
 function issueBudget(record: IssueRecord | null, config: ProjectConfig): number {
   const own = Number.parseInt(record?.meta.budget ?? '', 10);
   return own > 0 ? own : config.budget.tokensPerIssue;
@@ -503,7 +528,8 @@ function usageCommand(root: string, options: Options): number {
   if (!record) { console.error(`No issue record for ${id} in ${slash(join(root, '.ia-core', 'issues'))}`); return EXIT.error; }
   const usage = issueUsage(root, id, config);
   const budget = issueBudget(record, config);
-  const over = budget > 0 && usage.tokens >= budget;
+  const limits = limitViolations(root, usage.rows);
+  const over = (budget > 0 && usage.tokens >= budget) || limits.length > 0;
   // Antigravity leaves no cost/output tokens; capture its context-token ledger separately (opportunistic — no-op without it).
   const context = captureAntigravity(root, id, issueSince(root, id), options.flags.has('write'));
   if (options.flags.has('write')) {
@@ -522,7 +548,7 @@ function usageCommand(root: string, options: Options): number {
     }
     if (markdown !== record.markdown || Object.keys(values).length) writeFileSync(record.file, setFrontmatter(markdown, values), 'utf8');
   }
-  if (options.flags.has('json')) console.log(JSON.stringify({ id, tokens: usage.tokens, ...usage.total, unknown: usage.unknown, costUsd: usage.cost, budget: budget || null, overBudget: over, rows: usage.rows, antigravity: context.length ? { contextPeak: contextPeak(context), models: contextModels(context), rows: context } : null }, null, 2));
+  if (options.flags.has('json')) console.log(JSON.stringify({ id, tokens: usage.tokens, ...usage.total, unknown: usage.unknown, costUsd: usage.cost, budget: budget || null, overBudget: over, limits, rows: usage.rows, antigravity: context.length ? { contextPeak: contextPeak(context), models: contextModels(context), rows: context } : null }, null, 2));
   else {
     if (usage.rows.length) {
       const parts = [`IA-Core usage ${id}: ${compact(usage.tokens)} tokens`, `in ${compact(usage.total.input)} · out ${compact(usage.total.output)} · cache-w ${compact(usage.total.cacheWrite)} · cache-r ${compact(usage.total.cacheRead)}`];
@@ -531,6 +557,7 @@ function usageCommand(root: string, options: Options): number {
       if (usage.unknown) parts.push(`${usage.unknown} call(s) unmeasured (total is a floor)`);
       console.log(parts.join(' · '));
     }
+    for (const line of limits) console.log(`IA-Core limit reached · ${line}`);
     if (context.length) console.log(`IA-Core context ${id}: Antigravity ${compact(contextPeak(context))} tokens de contexto (pico) · ${context.length} conversa(s) · ${contextModels(context).join(', ') || 'modelo desconhecido'} · contabilidade de contexto, não custo`);
     else if (!usage.rows.length) console.log(`IA-Core usage ${id}: não medido. Só o Claude Code mede tokens (via hooks). O plugin do Antigravity não grava uso em disco, então não é medido; outras ferramentas ainda não.`);
   }

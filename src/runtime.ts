@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { loadFlow, renderSkill } from './flow.js';
+import { flowLimits, isGraphFlow, loadFlow, renderGraphSkill, renderSkill, validateFlow, type AgentFacts, type Flow } from './flow.js';
+import { flowHistory, freezeLegacyFlows, restoreFlow } from './flowstore.js';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -12,13 +13,34 @@ export const ADAPTERS = ['claude', 'codex', 'antigravity'] as const;
 export type Adapter = typeof ADAPTERS[number];
 export { EXIT };
 
-const AGENT_NAMES = ['ia-architect', 'ia-tester', 'ia-designer', 'ia-implementer', 'ia-security', 'ia-reviewer'];
+export const AGENT_NAMES = ['ia-architect', 'ia-tester', 'ia-designer', 'ia-implementer', 'ia-security', 'ia-reviewer'];
+/** Step limits of the selected open flow, read by the project runtime (`ia-core usage`). Rendered, so `check` keeps it current. */
+const FLOW_LIMITS = { source: join('templates', 'flows', 'flow-limits.json'), target: join('.ia-core', 'flow-limits.json') };
 const SKILL_FILES = ['SKILL.md', 'reference/issue-record.md', 'reference/definition-of-done.md'];
 const TEMPLATES = join('templates', 'project');
 /** The project runtime, vendored so hooks, git and CI run it from the repository itself — no Core checkout, no absolute path. */
 const VENDORED_RUNTIME = { source: join('dist', 'project.mjs'), target: join('.ia-core', 'bin', 'ia-core.mjs') };
 /** What a project gets in ia-core.json for the settings added in 0.3. */
-const DEFAULT_GOVERNANCE = { enforcement: { mode: 'warn', exempt: [] as string[] }, budget: { tokensPerIssue: 0 }, pricing: {} };
+const DEFAULT_GOVERNANCE = { enforcement: { mode: 'warn', exempt: [] as string[] }, budget: { tokensPerIssue: 0 }, pricing: {}, components: { obsidian: true } };
+/**
+ * Optional components, on by default. Obsidian: `.ia-core` is an Obsidian vault — a home note and a Bases view of the issue
+ * records (their frontmatter is already the properties). Managed, so `update` keeps them current; off removes them.
+ */
+const OBSIDIAN_FILES = [
+  { source: join('templates', 'obsidian', 'IA-Core.md'), target: join('.ia-core', 'IA-Core.md') },
+  { source: join('templates', 'obsidian', 'IA-Core.base'), target: join('.ia-core', 'IA-Core.base') },
+];
+/** Obsidian settings written once and then left to the person (Obsidian rewrites them): hide IA-Core's machinery from the vault. */
+const OBSIDIAN_SEED = { userIgnoreFilters: ['bin/', 'updates/', 'managed-files.json', 'config.json', 'flow-limits.json'] };
+export const COMPONENTS = ['obsidian'] as const;
+export type Component = typeof COMPONENTS[number];
+/** Components switched on in ia-core.json (`components`); a missing key means the default: on. */
+export function componentsOf(root: string): Record<Component, boolean> {
+  let configured: Record<string, unknown> = {};
+  const path = join(root, 'ia-core.json');
+  if (existsSync(path)) { try { const value = readJson<{ components?: unknown }>(path).components; if (isRecord(value)) configured = value; } catch { /* unreadable: defaults */ } }
+  return Object.fromEntries(COMPONENTS.map((name) => [name, configured[name] !== false])) as Record<Component, boolean>;
+}
 
 export const TIERS = ['strong', 'medium', 'cheap'] as const;
 export type Tier = typeof TIERS[number];
@@ -83,14 +105,31 @@ export function adaptersFrom(value: string | undefined): Adapter[] {
 
 // ---------------------------------------------------------------- managed files
 
-export function managedTemplates(adapters: Adapter[]): ManagedFile[] {
+/** Agents the project created in the studio: `.ia-core/agents/<name>.md` files that are not one of the six IA-Core agents. */
+export function customAgentNames(root: string | undefined): string[] {
+  if (!root) return [];
+  const dir = join(root, '.ia-core', 'agents');
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((file) => file.endsWith('.md')).map((file) => file.slice(0, -3))
+    .filter((name) => !AGENT_NAMES.includes(name) && /^[a-z][a-z0-9-]{1,38}[a-z0-9]$/.test(name)).sort();
+}
+
+export function managedTemplates(adapters: Adapter[], root?: string): ManagedFile[] {
   const files: ManagedFile[] = [];
   const push = (file: ManagedFile) => { if (!files.some((existing) => existing.target === slash(file.target))) files.push({ ...file, target: slash(file.target) }); };
   if (adapters.length) push({ ...VENDORED_RUNTIME, adapter: adapters[0] });
+  if (adapters.length && root) {
+    // A flow with a problem keeps its last limits file, like its SKILL.md: the pipeline runs on the last good rendering.
+    const selected = selectedFlow(coreRoot(), root);
+    if (selected.limits || (selected.problem && existsSync(join(root, FLOW_LIMITS.target)))) push({ ...FLOW_LIMITS, adapter: adapters[0] });
+  }
+  // Skipped when the package does not ship the notes (an older or partial install), like the flows.
+  if (adapters.length && root && componentsOf(root).obsidian && OBSIDIAN_FILES.every((file) => existsSync(join(coreRoot(), file.source)))) for (const file of OBSIDIAN_FILES) push({ ...file, adapter: adapters[0] });
+  const agents = [...AGENT_NAMES, ...customAgentNames(root)];
   for (const adapter of adapters) {
     const layout = LAYOUT[adapter];
     push({ source: join(TEMPLATES, layout.instructions), target: layout.instructions, adapter });
-    for (const name of AGENT_NAMES) push({ source: join(TEMPLATES, '.claude', 'agents', `${name}.md`), target: layout.agent(name), adapter });
+    for (const name of agents) push({ source: join(TEMPLATES, '.claude', 'agents', `${name}.md`), target: layout.agent(name), adapter });
     const skillRoot = join(layout.skills, 'ia-core-issue');
     for (const file of SKILL_FILES) push({ source: join(TEMPLATES, '.claude', 'skills', 'ia-core-issue', file), target: join(skillRoot, file), adapter });
   }
@@ -114,19 +153,68 @@ export function projectModels(root: string): Models {
   return models;
 }
 
+// ---------------------------------------------------------------- skills of an agent
+
+/** Adapters installed in a project (from its manifest), or Claude Code when it has none yet. */
+export function projectAdapters(root: string): Adapter[] { try { return readManifest(root)?.adapters ?? ['claude']; } catch { return ['claude']; } }
+/** The project folders a skill must be in for every installed tool to see it. */
+export function skillDirs(adapters: Adapter[]): string[] { return [...new Set(adapters.map((adapter) => LAYOUT[adapter].skills))]; }
+export const SKILL_RULE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+/** Skills an agent file lists (`skills: a, b`). */
+export function agentSkillNames(frontmatter: string): string[] {
+  return (frontmatter.match(/^skills:\s*(.*)$/m)?.[1] ?? '').split(',').map((skill) => skill.trim()).filter(Boolean);
+}
+/** The `description` of a SKILL.md, on one line (also a folded `>` / `|` block). */
+export function skillDescription(source: string): string {
+  const front = source.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '';
+  const lines = front.split(/\r?\n/);
+  const at = lines.findIndex((line) => /^description:/.test(line));
+  if (at < 0) return '';
+  let value = lines[at].replace(/^description:\s*/, '');
+  if (/^[>|][-+]?\s*$/.test(value)) { value = ''; for (const line of lines.slice(at + 1)) { if (!/^\s+\S/.test(line)) break; value += ` ${line.trim()}`; } }
+  return value.trim().replace(/^(["'])([\s\S]*)\1$/, '$2').replace(/\s+/g, ' ');
+}
+/** Skills the agent lists that are missing from a project folder some installed tool reads. */
+export function missingSkills(root: string, skills: string[], adapters = projectAdapters(root)): string[] {
+  return skills.filter((skill) => skillDirs(adapters).some((dir) => !existsSync(join(root, dir, skill, 'SKILL.md'))));
+}
+/**
+ * The "Skills" section appended to an agent's prompt: the skills this tool can open, read on demand (a skill's text costs tokens
+ * only when the task needs it). A listed skill that is not in the project is left out — the agent works with what it has.
+ */
+function skillsSection(root: string, adapter: Adapter, skills: string[]): string {
+  const lines: string[] = [];
+  for (const skill of skills) {
+    const path = join(LAYOUT[adapter].skills, skill, 'SKILL.md');
+    if (!existsSync(join(root, path))) continue;
+    const description = skillDescription(readFileSync(join(root, path), 'utf8'));
+    lines.push(`- \`${skill}\`${description ? ` — ${description.length > 160 ? `${description.slice(0, 157)}…` : description}` : ''} → \`${slash(path)}\``);
+  }
+  return lines.length ? `\n\n## Skills\nWhen the task matches one of these skills, read its SKILL.md first and follow it; otherwise do not open it.\n${lines.join('\n')}` : '';
+}
+
 function agentContent(core: string, root: string, adapter: Adapter, name: string, models: Models): string {
   const override = join(root, '.ia-core', 'agents', `${name}.md`);
-  const source = readFileSync(existsSync(override) ? override : join(core, TEMPLATES, '.claude', 'agents', `${name}.md`), 'utf8');
+  const fallback = join(core, TEMPLATES, '.claude', 'agents', `${name}.md`);
+  if (!existsSync(override) && !existsSync(fallback)) throw new Error(`Agent ${name} not found: no .ia-core/agents/${name}.md`);
+  const source = readFileSync(existsSync(override) ? override : fallback, 'utf8');
   const match = source.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/);
   if (!match) throw new Error(`Invalid agent template frontmatter: ${name}`);
   const tier = match[1].match(/^model:\s*\{\{(\w+)\}\}\s*$/m)?.[1];
   if (!tier || !TIERS.includes(tier as Tier)) throw new Error(`Agent template ${name} must declare model: {{strong|medium|cheap}}`);
-  const model = models[adapter][tier as Tier];
+  // A studio agent may pin a concrete model per tool (`model-claude:`, `model-codex:`, `model-antigravity:`); otherwise the tier decides.
+  const pinned = match[1].match(new RegExp(`^model-${adapter}:\\s*(\\S+)\\s*$`, 'm'))?.[1];
+  const model = pinned ?? models[adapter][tier as Tier];
   const effort = match[1].match(/^effort:\s*(\w+)\s*$/m)?.[1];
-  // Claude Code: 'effort' (if the override set it) passes through in the frontmatter; only the model tier is resolved.
-  if (adapter === 'claude') return source.replace(/^model:\s*\{\{\w+\}\}\s*$/m, `model: ${model || 'inherit'}`);
+  const skills = skillsSection(root, adapter, agentSkillNames(match[1]));
+  // Claude Code: 'effort' (if the override set it) passes through in the frontmatter; only the model is resolved. The skills line
+  // is dropped: Claude Code's own `skills:` field would preload every skill's full text; the prompt lists them for on-demand reading.
+  if (adapter === 'claude') {
+    const front = match[1].replace(/^(?:model-(?:claude|codex|antigravity)|skills):.*(?:\r?\n|$)/gm, '').replace(/^model:\s*\{\{\w+\}\}\s*$/m, `model: ${model || 'inherit'}`).replace(/\s+$/, '');
+    return skills ? `---\n${front}\n---\n\n${match[2].trim()}${skills}\n` : source.replace(match[1], front);
+  }
   const description = match[1].match(/^description:\s*(.*)$/m)?.[1]?.trim() ?? `IA-Core ${name} role`;
-  const body = match[2].trim();
+  const body = `${match[2].trim()}${skills}`;
   if (adapter === 'antigravity') {
     // Antigravity custom agent: Markdown with frontmatter; subagent only, never offered as the main agent.
     const tools = (match[1].match(/^tools:\s*(.*)$/m)?.[1] ?? '').split(',').map((tool) => tool.trim()).filter(Boolean).flatMap((tool) => {
@@ -140,22 +228,70 @@ function agentContent(core: string, root: string, adapter: Adapter, name: string
   return `name = ${JSON.stringify(name.replaceAll('-', '_'))}\ndescription = ${JSON.stringify(description)}\n${model ? `model = ${JSON.stringify(model)}\n` : ''}${effort ? `model_reasoning_effort = ${JSON.stringify(effort)}\n` : ''}developer_instructions = ${JSON.stringify(body)}\n`;
 }
 
-/** The ia-core-issue SKILL.md rendered from the project's selected flow: the package default, or a custom clone under .ia-core/flows. */
-function skillContent(core: string, root: string): string | undefined {
-  const templatePath = join(core, 'templates', 'flows', 'skill.template.md');
-  if (!existsSync(templatePath)) return undefined; // flows not shipped (older install): fall back to the static SKILL.md
-  let name = 'default';
+/** The flow named in ia-core.json (`flow`), or the default. */
+export function selectedFlowName(root: string): string {
   const config = join(root, 'ia-core.json');
-  if (existsSync(config)) { try { const f = (readJson<{ flow?: unknown }>(config)).flow; if (typeof f === 'string' && f.trim()) name = f.trim(); } catch { /* unreadable: default */ } }
-  let flowPath = join(core, 'templates', 'flows', 'default.json');
-  if (name !== 'default') { const custom = join(root, '.ia-core', 'flows', `${name}.json`); if (existsSync(custom)) flowPath = custom; }
-  if (!existsSync(flowPath)) return undefined;
-  return renderSkill(loadFlow(flowPath), readFileSync(templatePath, 'utf8'));
+  if (existsSync(config)) { try { const f = (readJson<{ flow?: unknown }>(config)).flow; if (typeof f === 'string' && f.trim()) return f.trim(); } catch { /* unreadable: default */ } }
+  return 'default';
 }
 
-function renderManaged(core: string, root: string, file: ManagedFile, models: Models, skill?: string): string {
+/** Prompt length and editing rights of every agent the project can use (the six IA-Core agents, their overrides, and studio agents). */
+export function agentFacts(core: string, root: string): AgentFacts {
+  const facts: AgentFacts = {};
+  for (const name of [...AGENT_NAMES, ...customAgentNames(root)]) {
+    const override = join(root, '.ia-core', 'agents', `${name}.md`);
+    const path = existsSync(override) ? override : join(core, TEMPLATES, '.claude', 'agents', `${name}.md`);
+    if (!existsSync(path)) continue;
+    const source = readFileSync(path, 'utf8');
+    const body = source.match(/^---\s*\r?\n[\s\S]*?\r?\n---\s*\r?\n([\s\S]*)$/)?.[1] ?? source;
+    const front = source.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '';
+    const tools = front.match(/^tools:\s*(.*)$/m)?.[1] ?? '';
+    facts[name] = { promptChars: body.trim().length, packaged: !existsSync(override), edits: /\bEdit\b/.test(tools), missingSkills: missingSkills(root, agentSkillNames(front)) };
+  }
+  return facts;
+}
+
+/**
+ * The project's selected flow and what it renders to: the SKILL.md /ia-core-issue follows and, for an open flow, its step limits.
+ * The default uses the curated template; an open flow from the studio is generated from its graph.
+ * A flow someone built is never swapped for another: when the selected flow is missing or no longer valid (a newer IA-Core may
+ * check more), `problem` says so and the flow's files keep their last rendering until a human fixes it in the studio.
+ */
+export type SelectedFlow = { skill?: string; limits?: string; problem?: string };
+function selectedFlow(core: string, root: string): SelectedFlow {
+  const templatePath = join(core, 'templates', 'flows', 'skill.template.md');
+  if (!existsSync(templatePath)) return {}; // flows not shipped (older install): fall back to the static SKILL.md
+  const name = selectedFlowName(root);
+  let flowPath = join(core, 'templates', 'flows', 'default.json');
+  if (name !== 'default') {
+    flowPath = join(root, '.ia-core', 'flows', `${name}.json`);
+    if (!existsSync(flowPath)) return { problem: `the selected flow "${name}" is missing (.ia-core/flows/${name}.json)${flowHistory(root, name).length ? ' — restore it in ia-core studio (Histórico)' : ''}` };
+  }
+  if (!existsSync(flowPath)) return {};
+  let flow: Flow;
+  try { flow = loadFlow(flowPath); } catch (error) { return { problem: `the selected flow "${name}" is not valid JSON: ${(error as Error).message}` }; }
+  if (!isGraphFlow(flow)) return { skill: renderSkill(flow, readFileSync(templatePath, 'utf8')) };
+  const errors = validateFlow(flow, agentFacts(core, root)).filter((issue) => issue.level === 'error');
+  if (errors.length) return { problem: `the selected flow "${name}" has errors — fix them in ia-core studio:\n${errors.map((issue) => `  - ${issue.message}`).join('\n')}` };
+  return {
+    skill: renderGraphSkill(flow, readFileSync(join(core, 'templates', 'flows', 'graph.template.md'), 'utf8')),
+    limits: `${JSON.stringify({ flow: name, steps: flowLimits(flow) }, null, 2)}\n`,
+  };
+}
+/** The selected flow's problem, if any (missing, broken JSON, errors). */
+export function flowProblem(root: string): string | undefined { return selectedFlow(coreRoot(), root).problem; }
+
+function renderManaged(core: string, root: string, file: ManagedFile, models: Models, flow: SelectedFlow): string {
+  const flowFile = file.source === FLOW_LIMITS.source || slash(file.source).endsWith('/ia-core-issue/SKILL.md');
+  if (flowFile && flow.problem) {
+    // Keep the last rendering of the human's flow rather than run another pipeline; with none on disk there is nothing to run.
+    const current = join(root, file.target);
+    if (existsSync(current)) return readFileSync(current, 'utf8');
+    throw new Error(flow.problem);
+  }
+  if (file.source === FLOW_LIMITS.source) return flow.limits ?? '';
   if (slash(file.source).includes('/.claude/agents/')) return agentContent(core, root, file.adapter, basename(file.source, '.md'), models);
-  if (skill !== undefined && slash(file.source).endsWith('/ia-core-issue/SKILL.md')) return skill;
+  if (flow.skill !== undefined && slash(file.source).endsWith('/ia-core-issue/SKILL.md')) return flow.skill;
   const path = join(core, file.source);
   if (!existsSync(path)) throw new Error(`IA-Core template is missing: ${path}`);
   return readFileSync(path, 'utf8');
@@ -217,7 +353,7 @@ export function mergeClaudeSettings(root: string, write: boolean): 'current' | '
   return 'updated';
 }
 /** Per-clone and per-tool setup that is not a managed file: Claude Code hooks, the git commit hook, the local-state ignore file. */
-const LOCAL_STATE = ['bypass.json', 'updates/'];
+const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json'];
 /** Returns true when the Claude Code hooks were (re)installed — a running session only loads them at start. */
 function installGovernance(root: string, adapters: Adapter[]): boolean {
   // Local state: a bypass belongs to one person, and update logs and backups differ on every machine.
@@ -226,6 +362,8 @@ function installGovernance(root: string, adapters: Adapter[]): boolean {
   const lines = current.split(/\r?\n/).map((line) => line.trim());
   const absent = LOCAL_STATE.filter((entry) => !lines.includes(entry));
   if (absent.length) { mkdirSync(dirname(ignore), { recursive: true }); writeFileSync(ignore, `${current.replace(/\s*$/, '')}\n${absent.join('\n')}\n`, 'utf8'); }
+  const obsidian = join(root, '.ia-core', '.obsidian', 'app.json');
+  if (componentsOf(root).obsidian && !existsSync(obsidian)) writeJson(obsidian, OBSIDIAN_SEED);
   let hooksInstalled = false;
   if (adapters.includes('claude')) {
     const state = mergeClaudeSettings(root, true);
@@ -271,9 +409,9 @@ export function initializeWorkspace(targetArg = '.', adapterArg?: string): numbe
     [join(root, '.ia-core', 'issues', '.gitkeep'), ''],
     [join(root, 'README.ia-core.md'), readFileSync(join(core, TEMPLATES, 'README.ia-core.md'), 'utf8')],
   ];
-  const managed = managedTemplates(adapters);
-  const skill = skillContent(core, root);
-  for (const file of managed) writes.push([join(root, file.target), renderManaged(core, root, file, models, skill)]);
+  const managed = managedTemplates(adapters, root);
+  const flow = selectedFlow(core, root);
+  for (const file of managed) writes.push([join(root, file.target), renderManaged(core, root, file, models, flow)]);
   const managedTargets = new Set(managed.map((file) => file.target));
 
   const installed: string[] = [];
@@ -318,8 +456,18 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
   let adapters = found.adapters;
   if (adapterArg) adapters = [...new Set([...adapters, ...adaptersFrom(adapterArg)])];
   const models = projectModels(root);
-  const skill = skillContent(core, root);
-  const templates = managedTemplates(adapters);
+  // The human's flows are theirs: freeze 0.5.0 clones (drawn from whatever default is installed) and bring a selected flow
+  // that went missing back from its history, before anything is rendered from them.
+  const frozen = freezeLegacyFlows(root, RUNTIME_VERSION, loadFlow(join(core, 'templates', 'flows', 'default.json')));
+  if (frozen.length) console.log(`IA-Core: 0.5.0 flow(s) frozen as open flows, so the default no longer changes them: ${frozen.join(', ')} (previous version in .ia-core/flows/.history)`);
+  const selectedName = selectedFlowName(root);
+  if (selectedName !== 'default' && !existsSync(join(root, '.ia-core', 'flows', `${selectedName}.json`)) && flowHistory(root, selectedName).length) {
+    restoreFlow(root, selectedName);
+    console.log(`IA-Core: the selected flow "${selectedName}" was missing; restored its latest version from .ia-core/flows/.history.`);
+  }
+  const flow = selectedFlow(core, root);
+  if (flow.problem) console.log(`IA-Core: WARNING — ${flow.problem}\n  The pipeline keeps the last SKILL.md generated from it until this is fixed.`);
+  const templates = managedTemplates(adapters, root);
   const byTarget = new Map(templates.map((file) => [file.target, file]));
   const managedPaths = found.files.map((file) => file.path);
   for (const file of templates) if (!managedPaths.includes(file.target) && !existsSync(join(root, file.target))) managedPaths.push(file.target);
@@ -346,7 +494,7 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
       removed.push(relative);
       continue;
     }
-    const content = renderManaged(core, root, template, models, skill);
+    const content = renderManaged(core, root, template, models, flow);
     const digest = hash(content);
     if (existsSync(destination) && hash(readFileSync(destination, 'utf8')) === digest) unchanged.push(relative);
     else {
@@ -386,7 +534,9 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
   if (removed.length) console.log(`Removed (no longer shipped): ${removed.join(', ')}`);
   if (backups.length) console.log(`Previous versions saved under .ia-core/updates/backups/${updateId}/`);
   console.log('Project source, issue records and ia-core.json settings were preserved.');
-  return { code: EXIT.ok, reload: changed.length > 0 || removed.length > 0 || hooksInstalled };
+  // Files a coding-tool session never loads (the Obsidian notes) do not ask for a restart.
+  const sessionFile = (path: string): boolean => !OBSIDIAN_FILES.some((file) => slash(file.target) === path);
+  return { code: EXIT.ok, reload: changed.some(sessionFile) || removed.some(sessionFile) || hooksInstalled };
 }
 
 // ---------------------------------------------------------------- self-update (npm)
@@ -467,18 +617,20 @@ function selfUpdate(root: string, projectVersion: string | undefined): number | 
 // ---------------------------------------------------------------- check
 
 type Installed = NonNullable<ReturnType<typeof readManifest>>;
-type Inspection = { outdated: string[]; modified: string[]; missing: string[]; gitHook: string; stale: boolean };
+type Inspection = { outdated: string[]; modified: string[]; missing: string[]; gitHook: string; problem?: string; stale: boolean };
 function inspect(root: string, found: Installed): Inspection {
   const core = coreRoot();
   const models = projectModels(root);
-  const skill = skillContent(core, root);
-  const templates = managedTemplates(found.adapters);
+  const flow = selectedFlow(core, root);
+  const templates = managedTemplates(found.adapters, root);
   const byTarget = new Map(templates.map((file) => [file.target, file]));
   const outdated: string[] = []; const modified: string[] = []; const missing: string[] = [];
   for (const entry of found.files) {
     const template = byTarget.get(entry.path);
     if (!template) { outdated.push(`${entry.path} (no longer shipped)`); continue; }
-    if (hash(renderManaged(core, root, template, models, skill)) !== entry.sha256) outdated.push(entry.path);
+    let rendered: string;
+    try { rendered = renderManaged(core, root, template, models, flow); } catch { missing.push(entry.path); continue; }
+    if (hash(rendered) !== entry.sha256) outdated.push(entry.path);
     const destination = join(root, entry.path);
     if (!existsSync(destination)) missing.push(entry.path);
     else if (hash(readFileSync(destination, 'utf8')) !== entry.sha256) modified.push(entry.path);
@@ -494,7 +646,7 @@ function inspect(root: string, found: Installed): Inspection {
   const enforcing = projectConfig(root).enforcement.mode !== 'off';
   const gitHook = enforcing ? installGitHook(root, true).status : 'current';
   if (gitHook === 'installed') outdated.push('git commit-msg hook (not installed in this clone)');
-  return { outdated, modified, missing, gitHook, stale: found.manifest.coreVersion !== RUNTIME_VERSION || outdated.length > 0 || missing.length > 0 };
+  return { outdated, modified, missing, gitHook, problem: flow.problem, stale: found.manifest.coreVersion !== RUNTIME_VERSION || outdated.length > 0 || missing.length > 0 };
 }
 
 /**
@@ -532,6 +684,7 @@ export function checkWorkspace(targetArg = '.', autoUpdate = true): number {
     if (state.stale) { console.log('IA-Core: the update could not fix everything:'); report(); }
   } else if (state.stale) console.log(`  Run: ${cliCommand()} update "${slash(root)}"`);
   if (!state.stale) console.log(`IA-Core: up to date (${RUNTIME_VERSION})`);
+  if (state.problem) console.log(`IA-Core: WARNING — ${state.problem}\n  The pipeline runs the last SKILL.md generated from this flow; tell the human, who fixes it in ia-core studio.`);
   if (state.missing.length) console.log(`IA-Core: managed files missing (update restores them): ${state.missing.join(', ')}`);
   if (state.modified.length) console.log(`IA-Core: managed files modified locally (update backs them up and overwrites): ${state.modified.join(', ')}`);
   if (state.gitHook === 'foreign' || state.gitHook === 'hooks-path') console.log(`IA-Core: another tool owns the git commit-msg hook; commits are not attributed to issues until it runs: node ${VENDORED_PATH} commit-msg "$1"`);
@@ -579,6 +732,13 @@ export function validateManifest(targetArg = '.'): number {
       else {
         if (data.enforcement.mode !== undefined && !MODES.includes(data.enforcement.mode as typeof MODES[number])) errors.push(`enforcement.mode must be one of ${MODES.join(', ')}`);
         if (data.enforcement.exempt !== undefined && (!Array.isArray(data.enforcement.exempt) || data.enforcement.exempt.some((path) => typeof path !== 'string'))) errors.push('enforcement.exempt must be a list of project-relative paths');
+      }
+    }
+    if (data.components !== undefined) {
+      if (!isRecord(data.components)) errors.push(`components must be an object of switches (${COMPONENTS.join(', ')})`);
+      else for (const [name, value] of Object.entries(data.components)) {
+        if (!COMPONENTS.includes(name as Component)) errors.push(`components.${name}: unknown component (use ${COMPONENTS.join(', ')})`);
+        else if (typeof value !== 'boolean') errors.push(`components.${name} must be true or false`);
       }
     }
     if (data.budget !== undefined && (!isRecord(data.budget) || (data.budget.tokensPerIssue !== undefined && !(typeof data.budget.tokensPerIssue === 'number' && data.budget.tokensPerIssue >= 0)))) errors.push('budget.tokensPerIssue must be a number of tokens (0 = no budget)');
