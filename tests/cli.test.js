@@ -81,11 +81,11 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   assert.ok(managed.files.some((file) => file.path === '.ia-core/bin/ia-core.mjs'), 'the project runtime is vendored and managed');
   assert.equal(spawnSync(process.execPath, [join(project, '.ia-core', 'bin', 'ia-core.mjs'), 'version'], { encoding: 'utf8' }).stdout.trim(), VERSION, 'the vendored runtime runs without the Core');
   assert.deepEqual([manifest.enforcement, manifest.budget, manifest.pricing], [{ mode: 'warn', exempt: [] }, { tokensPerIssue: 0 }, {}]);
-  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n.obsidian/workspace*.json\n');
+  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\n');
   assert.match(output, /Claude Code hooks installed in \.claude\/settings\.json/);
   const hooks = readJson(project, '.claude', 'settings.json').hooks;
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreToolUse', 'SubagentStop', 'Stop']);
-  assert.deepEqual(hooks.PreToolUse, [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell', hooks: [{ type: 'command', command: 'node', args: ['-e', "const f=process.argv[1];if(!require('fs').existsSync(f))process.exit(0);import(require('url').pathToFileURL(f).href)", '${CLAUDE_PROJECT_DIR}/.ia-core/bin/ia-core.mjs', 'hook'] }] }]);
+  assert.deepEqual(hooks.PreToolUse, [{ matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task|Read|Grep|Glob|Skill', hooks: [{ type: 'command', command: 'node', args: ['-e', "const f=process.argv[1];if(!require('fs').existsSync(f))process.exit(0);import(require('url').pathToFileURL(f).href)", '${CLAUDE_PROJECT_DIR}/.ia-core/bin/ia-core.mjs', 'hook'] }] }]);
   assert.equal(hooks.SubagentStop[0].matcher, '^ia-');
 
   run(['validate', project]);
@@ -404,7 +404,7 @@ test('check updates an outdated project by itself, asks for a restart, and never
   const output = run(['check', project], 6);
   assert.match(output, /outdated \(installed 0\.1\.0[\s\S]*updating this project\.[\s\S]*Updated IA-Core 0\.1\.0 -> [\s\S]*up to date[\s\S]*Restart the session/);
   assert.deepEqual(readJson(project, '.ia-core', 'config.json'), { coreVersion: VERSION, issuesDirectory: '.ia-core/issues' }, 'the old checkout path is dropped');
-  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n.obsidian/workspace*.json\n', 'update logs and backups stay on the machine');
+  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\n', 'update logs and backups stay on the machine');
   assert.match(run(['check', project]), /^IA-Core: up to date/, 'the next run goes straight on');
 
   // Two developers updating to the same version must not produce a git conflict.

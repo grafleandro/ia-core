@@ -406,3 +406,105 @@ test('ia-core flow export / import --select / list from the command line', () =>
   assert.match(read(b, '.claude', 'skills', 'ia-core-issue', 'SKILL.md'), /flow "cli-fluxo"/);
   assert.match(cli('list').stdout, /origem\/cli-fluxo/);
 }));
+
+// ---------------------------------------------------------------- live view ("Ao vivo")
+
+function issue(root, id, { status = 'in-progress', title = `Issue ${id}`, history = '' } = {}) {
+  mkdirSync(join(root, '.ia-core', 'issues'), { recursive: true });
+  writeFileSync(join(root, '.ia-core', 'issues', `${id}.md`), `---\nid: ${id}\ntitle: ${title}\nstatus: ${status}\nphase: implementation\nbranch: none\nremediation: 1\nupdated: 2026-12-23\n---\n\n# ${id}\n\n## Histórico\n${history}\n## Limitações e handoff\n`);
+}
+const events = (rows) => rows.map((row, index) => JSON.stringify({ v: 1, at: new Date(Date.UTC(2026, 11, 23, 13, 0, index)).toISOString(), ...row })).join('\n') + '\n';
+
+test('portraits: who draws each agent in the live view, saved as portrait: and never passed to the coding tool', () => project((root) => {
+  assert.equal(studio.portraitOf('ia-architect'), 'arquiteto');
+  assert.equal(studio.portraitOf('ia-tester', '', 'write'), 'testador');
+  assert.equal(studio.portraitOf('ia-tester', '', 'run'), 'verificador');
+  assert.equal(studio.portraitOf('ia-refinamento'), 'analista', 'a studio agent is guessed from its name');
+  assert.equal(studio.portraitOf('ia-avaliador'), 'avaliador');
+  assert.equal(studio.portraitOf('ia-docs-writer'), 'generico');
+  assert.equal(studio.portraitOf('ia-docs-writer', 'revisor'), 'revisor', 'an explicit portrait wins');
+  studio.saveAgentOverride(root, 'ia-avaliador', { body: 'Avalia o risco do plano.', tier: 'medium', tools: ['Read'], description: 'Avalia o impacto', portrait: 'seguranca' });
+  assert.match(read(root, '.ia-core', 'agents', 'ia-avaliador.md'), /^portrait: seguranca$/m);
+  assert.equal(studio.studioState(root).agents.find((agent) => agent.name === 'ia-avaliador').portrait, 'seguranca');
+  assert.throws(() => studio.saveAgentOverride(root, 'ia-avaliador', { body: 'x', tier: 'medium', tools: [], description: 'x', portrait: 'astronauta' }), /retrato inválido/);
+  const flow = studio.newFlow(root, 'com-avaliador');
+  flow.nodes.splice(1, 0, { id: 'aval', type: 'agent', title: 'Avaliador', agent: 'ia-avaliador', outcomes: ['ok'], x: 0, y: 0 });
+  flow.edges = [{ id: 'a', from: 'start', outcome: 'next', to: 'aval' }, { id: 'b', from: 'aval', outcome: 'ok', to: flow.nodes.at(-1).id }];
+  studio.saveFlow(root, 'com-avaliador', flow);
+  studio.selectFlow(root, 'com-avaliador');
+  studio.applyStudio(root);
+  assert.doesNotMatch(read(root, '.claude', 'agents', 'ia-avaliador.md'), /portrait/, 'the coding tool never sees the portrait');
+}));
+
+test('live: the snapshot joins the flow, the portraits and what the hooks recorded; the stream pushes each change', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'ia-core-studio-'));
+  const root = join(tmp, 'proj');
+  try {
+    initializeWorkspace(root);
+    issue(root, 'WI-001', { title: 'Exportar pedidos em CSV', history: '- 2026-12-23 · 01 · ia-architect (opus) · ok · runs/WI-001/01-architect.md\n- 2026-12-23 · 02 · humano · plano v1 aprovado\n' });
+    issue(root, 'WI-000', { status: 'done' });
+    const runs = join(root, '.ia-core', 'runs', 'WI-001');
+    mkdirSync(runs, { recursive: true });
+    writeFileSync(join(runs, '01-architect.md'), '# plano\nResult: ok\n');
+    writeFileSync(join(runs, 'events.jsonl'), events([{ ev: 'start', run: '01-architect', agent: 'ia-architect' }, { ev: 'tool', agent: 'ia-architect', agentId: 'a1', tool: 'Read', arg: 'src/a.js' }, { ev: 'stop', run: '01-architect', agent: 'ia-architect', agentId: 'a1', result: 'ok' }]) + '{torn');
+    writeFileSync(join(runs, 'usage.jsonl'), JSON.stringify({ v: 1, at: 'x', key: 's:a1:opus', run: '01-architect', agent: 'ia-architect', model: 'claude-opus', session: 's', input: 10, output: 20, cacheWrite: 0, cacheRead: 70, calls: 2, unknown: 0 }) + '\n');
+
+    const list = studio.liveIssues(root);
+    assert.deepEqual(list.map((entry) => [entry.id, entry.open, entry.recorded]), [['WI-001', true, true], ['WI-000', false, false]], 'open issues first, even when a finished one changed later');
+    const snap = studio.liveSnapshot(root, root, 'WI-001');
+    assert.equal(snap.title, 'Exportar pedidos em CSV');
+    assert.equal(snap.flowName, 'default');
+    assert.equal(snap.events.length, 3, 'a torn last line is skipped');
+    assert.equal(snap.runFiles[Object.keys(snap.agents).find((id) => snap.agents[id].name === 'ia-architect')], '01-architect');
+    assert.deepEqual(Object.values(snap.agents).filter((agent) => agent.name === 'ia-tester').map((agent) => agent.portrait).sort(), ['testador', 'verificador'], 'the tester writes tests in one step and runs them in another');
+    assert.deepEqual(snap.runs.map((run) => run.file), ['01-architect']);
+    assert.deepEqual(snap.usage, [{ run: '01-architect', model: 'claude-opus', tokens: 100 }]);
+    assert.deepEqual(snap.history, [{ date: '2026-12-23', agent: 'ia-architect', model: 'opus', result: 'ok', run: '01-architect' }, { date: '2026-12-23', agent: 'humano', model: '', result: 'plano v1 aprovado', run: '' }]);
+    assert.ok(snap.flow.nodes.every((node) => !('instructions' in node)), 'the orchestrator instructions stay out of the page');
+    assert.throws(() => studio.liveSnapshot(root, join(tmp, 'elsewhere'), 'WI-001'), /checkout desconhecido/, 'only this project and its worktrees are read');
+    assert.throws(() => studio.liveSnapshot(root, root, '../x'), /não encontrada/);
+
+    const srv = studio.studioServer(root);
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      assert.match(await (await fetch(`http://127.0.0.1:${port}/live`)).text(), /<title>/);
+      assert.equal((await (await fetch(`http://127.0.0.1:${port}/api/live`)).json()).issues[0].id, 'WI-001');
+      assert.equal((await fetch(`http://127.0.0.1:${port}/api/live/stream?id=nope`)).status, 400);
+      const controller = new AbortController();
+      const response = await fetch(`http://127.0.0.1:${port}/api/live/stream?id=WI-001`, { signal: controller.signal });
+      assert.match(response.headers.get('content-type'), /text\/event-stream/);
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let text = '';
+      const snapshots = () => text.split('\n\n').filter((chunk) => chunk.startsWith('event: snapshot')).map((chunk) => JSON.parse(chunk.slice(chunk.indexOf('data: ') + 6)));
+      const until = async (count) => { while (snapshots().length < count) { const { value, done } = await reader.read(); if (done) break; text += decoder.decode(value, { stream: true }); } };
+      await until(1);
+      assert.equal(snapshots()[0].events.length, 3);
+      await new Promise((r) => setTimeout(r, 30));
+      writeFileSync(join(runs, 'events.jsonl'), events([{ ev: 'start', run: '01-architect', agent: 'ia-architect' }, { ev: 'stop', run: '01-architect', result: 'ok' }, { ev: 'start', run: '02-tester-write', agent: 'ia-tester' }]));
+      await until(2);
+      assert.equal(snapshots()[1].events.at(-1).run, '02-tester-write', 'a change on disk reaches the page without a reload');
+      controller.abort();
+    } finally { srv.close(); }
+  } finally { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});
+
+test('live: an issue running in a git worktree shows up in the main checkout\'s Studio', { skip: spawnSync('git', ['--version']).error && 'git not available' }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'ia-core-studio-'));
+  const root = join(tmp, 'proj');
+  const git = (cwd, args) => { const r = spawnSync('git', ['-c', 'user.name=Dev', '-c', 'user.email=dev@example.test', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return r.stdout; };
+  try {
+    initializeWorkspace(root);
+    git(root, ['init', '-q']);
+    git(root, ['add', '-A']);
+    git(root, ['commit', '-q', '-m', 'init']);
+    const wt = join(tmp, 'wt');
+    git(root, ['worktree', 'add', '-q', '-b', 'issue/WI-007', wt]);
+    issue(wt, 'WI-007');
+    const found = studio.liveIssues(root).find((entry) => entry.id === 'WI-007');
+    assert.ok(found, 'the worktree issue is listed');
+    assert.deepEqual([found.branch, found.main], ['issue/WI-007', false]);
+    assert.equal(studio.liveSnapshot(root, found.checkout, 'WI-007').branch, 'issue/WI-007');
+  } finally { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+});

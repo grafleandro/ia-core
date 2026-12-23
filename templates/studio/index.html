@@ -14,6 +14,7 @@ button,input,select,textarea{font:inherit}
 .bar{display:flex;align-items:center;gap:8px;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--panel);flex-wrap:wrap}
 .logo{margin-right:6px}.logo b{color:var(--accent)}
 .sp{flex:1}
+a.btn{text-decoration:none;display:inline-flex;align-items:center}
 .btn{font-size:13px;color:var(--ink);background:var(--panel-2);border:1px solid var(--line);border-radius:8px;padding:6px 12px;cursor:pointer}
 .btn:hover:not([disabled]){border-color:var(--accent)}.btn.primary{background:var(--accent);color:var(--accent-ink);border-color:transparent;font-weight:600}
 .btn.danger:hover:not([disabled]){border-color:var(--gate);color:var(--gate)}
@@ -110,6 +111,7 @@ textarea.prompt{min-height:220px}
     <input type="file" id="importFile" accept=".json,application/json" hidden>
     <div class="sp"></div>
     <span class="badge" id="issuesBadge"></span>
+    <a class="btn" id="liveBtn" href="/live" title="Acompanhe a issue que está rodando: cada agente numa estação do estúdio">● Ao vivo</a>
     <button class="btn" id="previewBtn">Prévia do SKILL.md</button>
     <button class="btn primary" id="applyBtn">Aplicar</button>
   </div>
@@ -425,6 +427,7 @@ The only file you may write is the run file the orchestrator names (.ia-core/run
 
 Be short: findings with file:line, no restating the task. When the orchestrator lists possible results, end with one line \`Result: <result>\`.`;}
 function counter(len){const L=state.promptLimits;const cls=len>L.max?"bad":(len<L.idealMin||len>L.idealMax)?"warn":"ok";return `<div class="counter ${cls}" id="pCount">${len} caracteres · ideal ${L.idealMin}–${L.idealMax} · máx. ${L.max}</div>`;}
+const PORTRAIT_LABEL={analista:"Analista",arquiteto:"Arquiteto",avaliador:"Avaliador",testador:"Testador",designer:"Designer",dev:"Dev",seguranca:"Segurança",revisor:"Revisor",verificador:"Verificador",orquestrador:"Orquestrador",generico:"Genérico"};
 function agentForm(ag,dis){
   const used=ag.usedBy.filter(f=>f!==flow.name);
   const tierModel=t=>{const m=state.models||{};return ["claude","codex","antigravity"].map(k=>m?.[k]?.[t]?`${k}: ${m[k][t]}`:"").filter(Boolean).join(" · ");};
@@ -442,6 +445,7 @@ function agentForm(ag,dis){
       <datalist id="skillList">${state.skills.map(s=>`<option value="${esc(s.name)}">${esc((s.inProject?"✓ ":"")+s.description.slice(0,90))}</option>`).join("")}</datalist>
       <div class="hintline">Skill fora do projeto: o Studio oferece instalar (copia para .claude/skills e .agents/skills, vai junto com o repositório). Sem instalar, o agente segue sem ela.</div></div>
     <div class="field"><label class="lbl" for="aEff">Esforço (Claude Code e Codex; ignorado no Antigravity)</label><select class="in" id="aEff" ${dis}>${["",...state.efforts].map(e=>`<option value="${e}" ${(ag.effort||"")===e?"selected":""}>${e||"(herdar)"}</option>`).join("")}</select></div>
+    <div class="field"><label class="lbl" for="aPortrait">Retrato (quem desenha este agente na aba Ao vivo)</label><select class="in" id="aPortrait" ${dis}><option value="" ${ag.portrait?"":"selected"}>(automático: ${esc(PORTRAIT_LABEL[ag.portraitAuto]||ag.portraitAuto||"genérico")})</option>${(state.portraits||[]).map(p=>`<option value="${p}" ${ag.portrait===p?"selected":""}>${esc(PORTRAIT_LABEL[p]||p)}</option>`).join("")}</select><div class="hintline">Só o Studio usa. O agente que roda no Claude Code, Codex ou Antigravity não muda.</div></div>
     <div class="btns"><button class="btn primary" id="aSave" ${dis}>Salvar agente</button>${ag.overridden?`<button class="btn danger" id="aReset" ${dis}>${ag.builtIn?"Voltar ao padrão do IA-Core":"Excluir agente"}</button>`:""}</div>`;
 }
 function bindAgent(ag){
@@ -457,7 +461,7 @@ function bindAgent(ag){
   $("#aTier").querySelectorAll("button").forEach(b=>b.onclick=()=>{tier=b.dataset.v;$("#aTier").querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",x===b));});
   const saveAgent=async msg=>{
     const models={};for(const k of ["claude","codex","antigravity"]){const v=$("#aM_"+k).value.trim();if(v)models[k]=v;}
-    try{await api("/api/agent",{name:ag.name,description:$("#aDesc").value,tier,tools:[...insp.querySelectorAll(".tool input:checked")].map(c=>c.value),body:body.value,effort:$("#aEff").value,models,skills});
+    try{await api("/api/agent",{name:ag.name,description:$("#aDesc").value,tier,tools:[...insp.querySelectorAll(".tool input:checked")].map(c=>c.value),body:body.value,effort:$("#aEff").value,models,skills,portrait:$("#aPortrait").value});
       toast(msg);const id=sel?.id;await load(flow.name);sel=id?{kind:"node",id}:null;render();drawInsp();}catch(err){toast(err.message,true);}
   };
   $("#aSave").onclick=()=>saveAgent("agente salvo");

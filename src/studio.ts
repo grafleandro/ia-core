@@ -2,6 +2,7 @@
 // the SKILL.md generated from the selected flow. The package default is read-only; clones are open flows (a graph of blocks)
 // under .ia-core/flows, and agents (the six IA-Core ones overridden, or new ones) under .ia-core/agents — both survive `update`.
 // Serves a self-contained page and a small JSON API on 127.0.0.1.
+import { spawnSync } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -9,18 +10,21 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENT_NAMES, COMPONENTS, RUNTIME_VERSION, SKILL_RULE, agentFacts, agentSkillNames, componentsOf, customAgentNames, flowProblem, missingSkills, projectAdapters, selectedFlowName, skillDescription, skillDirs, updateWorkspace, type Component } from './runtime.js';
 import { BASELINE_PREFIX, baselineFlow, baselineVersions, defaultAsGraph, defaultChanges, deletedFlows, flowHistory, flowsDir, recordDefault, restoreFlow, snapshotFlow } from './flowstore.js';
-import { NAME_RULE, PROMPT_LIMITS, isGraphFlow, loadFlow, renderGraphSkill, renderSkill, toGraphFlow, validateFlow, type Flow, type FlowGraph, type FlowIssue } from './flow.js';
+import { NAME_RULE, PROMPT_LIMITS, isGraphFlow, loadFlow, renderGraphSkill, renderSkill, runFiles, toGraphFlow, validateFlow, type Flow, type FlowGraph, type FlowIssue } from './flow.js';
+import { eventsFile, issueRecord, issueRecords, readUsage, totalTokens, type LiveEvent } from './project.mjs';
 
 const TIERS = ['strong', 'medium', 'cheap'] as const;
 type Tier = typeof TIERS[number];
 const EFFORTS = ['low', 'medium', 'high'];
 const TOOLS = ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'Bash'];
+/** Who draws each agent in the "Ao vivo" tab. Saved as `portrait:` in the agent's frontmatter; only the Studio reads it. */
+export const PORTRAITS = ['analista', 'arquiteto', 'avaliador', 'testador', 'designer', 'dev', 'seguranca', 'revisor', 'verificador', 'orquestrador', 'generico'];
 const MODEL_KEYS = ['claude', 'codex', 'antigravity'] as const;
 type AgentModels = Partial<Record<typeof MODEL_KEYS[number], string>>;
 const coreRoot = (): string => resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
-interface AgentData { tier: string; effort: string; tools: string[]; description: string; body: string; models: AgentModels; skills: string[] }
-interface AgentView extends AgentData { name: string; builtIn: boolean; overridden: boolean; chars: number; usedBy: string[] }
+interface AgentData { tier: string; effort: string; tools: string[]; description: string; body: string; models: AgentModels; skills: string[]; portrait: string }
+interface AgentView extends AgentData { name: string; builtIn: boolean; overridden: boolean; chars: number; usedBy: string[]; portraitAuto: string }
 
 function parseAgent(source: string): AgentData {
   const match = source.match(/^---\s*\r?\n([\s\S]*?)\r?\n---\s*\r?\n([\s\S]*)$/);
@@ -36,6 +40,7 @@ function parseAgent(source: string): AgentData {
     body,
     models,
     skills: agentSkillNames(front),
+    portrait: front.match(/^portrait:\s*([a-z]+)\s*$/m)?.[1] ?? '',
   };
 }
 
@@ -68,7 +73,7 @@ function readAgents(root: string, flows: Flow[]): AgentView[] {
     const source = agentSource(root, name) as { path: string; overridden: boolean };
     const data = parseAgent(readFileSync(source.path, 'utf8'));
     const usedBy = flows.filter((flow) => toGraphFlow(flow, defaultGraph()).nodes.some((node) => node.agent === name)).map((flow) => flow.name);
-    return { name, builtIn: AGENT_NAMES.includes(name), overridden: source.overridden, chars: data.body.length, usedBy, ...data };
+    return { name, builtIn: AGENT_NAMES.includes(name), overridden: source.overridden, chars: data.body.length, usedBy, portraitAuto: portraitOf(name), ...data };
   });
 }
 
@@ -98,6 +103,7 @@ export function studioState(root: string): unknown {
     selected: selectedFlowName(root),
     tiers: TIERS,
     efforts: EFFORTS,
+    portraits: PORTRAITS,
     tools: TOOLS,
     promptLimits: PROMPT_LIMITS,
     flows: [
@@ -200,7 +206,7 @@ export function saveAgentOverride(root: string, name: string, data: AgentInput):
   writeFileSync(overridePath(root, name), text, 'utf8');
 }
 
-type AgentInput = { body: string; tier: string; tools: string[]; description?: string; effort?: string; models?: AgentModels; skills?: string[] };
+type AgentInput = { body: string; tier: string; tools: string[]; description?: string; effort?: string; models?: AgentModels; skills?: string[]; portrait?: string };
 /** The agent file saveAgentOverride writes, validated: also how an imported agent is checked and compared with the project's. */
 function agentFileText(root: string, name: string, data: AgentInput): string {
   if (!NAME_RULE.test(name)) throw new Error(`nome de agente inválido: ${name} (letras minúsculas, números e hífen, 3 a 40)`);
@@ -224,6 +230,9 @@ function agentFileText(root: string, name: string, data: AgentInput): string {
   if (badSkill) throw new Error(`skill inválida: ${badSkill} (nome da pasta da skill: letras minúsculas, números e hífen)`);
   if (skills.length > 10) throw new Error('no máximo 10 skills por agente');
   if (skills.length) lines.push(`skills: ${skills.join(', ')}`);
+  const portrait = data.portrait?.trim();
+  if (portrait && !PORTRAITS.includes(portrait)) throw new Error(`retrato inválido: ${portrait} (use ${PORTRAITS.join(', ')})`);
+  if (portrait) lines.push(`portrait: ${portrait}`);
   lines.push('---', '', body, '');
   return lines.join('\n');
 }
@@ -455,6 +464,121 @@ export function importFromLibrary(root: string, project: string, name: string, o
   return importFlow(root, JSON.parse(readFileSync(path, 'utf8')), options);
 }
 
+// ---------------------------------------------------------------- live view ("Ao vivo")
+// The Studio only reads what the hooks recorded: events.jsonl, the run files, usage.jsonl and the record. It never writes.
+
+/** Who draws an agent: its `portrait:`, the IA-Core agent's own, or a guess from a studio agent's name. */
+export function portraitOf(name: string, explicit = '', mode = ''): string {
+  if (PORTRAITS.includes(explicit)) return explicit;
+  if (name === 'ia-tester') return mode === 'run' ? 'verificador' : 'testador';
+  const own: Record<string, string> = { 'ia-architect': 'arquiteto', 'ia-designer': 'designer', 'ia-implementer': 'dev', 'ia-security': 'seguranca', 'ia-reviewer': 'revisor' };
+  if (own[name]) return own[name];
+  const guesses: Array<[RegExp, string]> = [[/refin|analis|requis|grill|brief/, 'analista'], [/avali|impact|risc|risk|triag/, 'avaliador'], [/arquit|architect|planej/, 'arquiteto'], [/verif|valid/, 'verificador'], [/test|qa/, 'testador'], [/design|ux/, 'designer'], [/secur|segur/, 'seguranca'], [/review|revis/, 'revisor'], [/implement|dev|code/, 'dev']];
+  return guesses.find(([rule]) => rule.test(name))?.[1] ?? 'generico';
+}
+
+export type Checkout = { path: string; branch: string; main: boolean };
+const samePath = (a: string, b: string): boolean => process.platform === 'win32' ? resolve(a).toLowerCase() === resolve(b).toLowerCase() : resolve(a) === resolve(b);
+/** This project and its git worktrees that have IA-Core: a session may run the pipeline in any of them. */
+export function checkouts(root: string): Checkout[] {
+  const out: Checkout[] = [{ path: resolve(root), branch: '', main: true }];
+  const result = spawnSync('git', ['worktree', 'list', '--porcelain'], { cwd: root, encoding: 'utf8' });
+  if (result.status !== 0) return out;
+  for (const block of result.stdout.split(/\r?\n\r?\n/)) {
+    const path = block.match(/^worktree (.+)$/m)?.[1]?.trim();
+    if (!path) continue;
+    const branch = block.match(/^branch refs\/heads\/(.+)$/m)?.[1]?.trim() ?? '';
+    const known = out.find((checkout) => samePath(checkout.path, path));
+    if (known) known.branch = branch;
+    else if (existsSync(join(path, '.ia-core'))) out.push({ path: resolve(path), branch, main: false });
+  }
+  return out;
+}
+const mtime = (path: string): number => { try { return statSync(path).mtimeMs; } catch { return 0; } };
+const runsDir = (checkout: string, id: string): string => join(checkout, '.ia-core', 'runs', id);
+const OPEN_STATUSES = ['draft', 'awaiting-plan-approval', 'in-progress', 'needs-human-decision'];
+
+export type LiveIssue = { id: string; title: string; status: string; phase: string; checkout: string; branch: string; main: boolean; updated: string; recorded: boolean; open: boolean };
+/** Every issue of every checkout: open ones first, then newest activity; an issue seen in several checkouts keeps its most recent copy. */
+export function liveIssues(root: string): LiveIssue[] {
+  const byId = new Map<string, LiveIssue & { ms: number }>();
+  for (const checkout of checkouts(root)) {
+    for (const record of issueRecords(checkout.path)) {
+      const dir = runsDir(checkout.path, record.id);
+      const files = existsSync(dir) ? readdirSync(dir).map((file) => mtime(join(dir, file))) : [];
+      const ms = Math.max(mtime(record.file), ...files);
+      const status = record.meta.status ?? '';
+      const entry = { id: record.id, title: record.meta.title ?? record.id, status, phase: record.meta.phase ?? '', checkout: checkout.path, branch: checkout.branch, main: checkout.main, updated: new Date(ms).toISOString(), recorded: existsSync(eventsFile(checkout.path, record.id)), open: OPEN_STATUSES.includes(status), ms };
+      const seen = byId.get(record.id);
+      if (!seen || ms > seen.ms) byId.set(record.id, entry);
+    }
+  }
+  return [...byId.values()].sort((a, b) => Number(b.open) - Number(a.open) || b.ms - a.ms).map(({ ms, ...issue }) => issue);
+}
+
+function readEvents(checkout: string, id: string): LiveEvent[] {
+  const file = eventsFile(checkout, id);
+  if (!existsSync(file)) return [];
+  const out: LiveEvent[] = [];
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    try { const event = JSON.parse(line) as LiveEvent; if (event && typeof event.ev === 'string' && typeof event.at === 'string') out.push(event); } catch { /* a torn line while a hook writes */ }
+  }
+  return out;
+}
+/** Lines of the record's Histórico: `- YYYY-MM-DD · NN · agent (model) · result · runs/<ID>/<file>.md` (how Codex and Antigravity are followed). */
+function historyOf(markdown: string): Array<{ date: string; agent: string; model: string; result: string; run: string }> {
+  const section = markdown.split(/^## Histórico\s*$/m)[1]?.split(/^## /m)[0] ?? '';
+  return section.split(/\r?\n/).map((line) => line.match(/^-\s*(\d{4}-\d\d-\d\d)\s*·\s*\d+\s*·\s*([^·(]+?)\s*(?:\(([^)]*)\))?\s*·\s*([^·]+?)\s*(?:·\s*runs\/[^/]+\/([\w.-]+)\.md)?\s*$/)).filter((match): match is RegExpMatchArray => match !== null)
+    .map((match) => ({ date: match[1], agent: match[2].trim(), model: match[3]?.trim() ?? '', result: match[4].trim(), run: match[5] ?? '' }));
+}
+function findCheckout(root: string, path: string): Checkout {
+  const checkout = checkouts(root).find((candidate) => samePath(candidate.path, path || root));
+  if (!checkout) throw new Error('checkout desconhecido');
+  return checkout;
+}
+
+/** What the live view draws for one issue: its flow, who draws each step, and everything recorded so far. */
+export function liveSnapshot(root: string, checkoutPath: string, id: string): unknown {
+  const checkout = findCheckout(root, checkoutPath);
+  const record = issueRecord(checkout.path, id);
+  if (!record) throw new Error(`issue ${id} não encontrada`);
+  const flowName = selectedFlowName(checkout.path);
+  const flow = findFlow(checkout.path, flowName) ?? findFlow(checkout.path, 'default') as Flow;
+  const graph = toGraphFlow(flow, defaultGraph());
+  const agents = readAgents(checkout.path, [flow]);
+  const byName = new Map(agents.map((agent) => [agent.name, agent]));
+  const dir = runsDir(checkout.path, id);
+  const config = readConfig(checkout.path);
+  return {
+    id, title: record.meta.title ?? id, status: record.meta.status ?? '', phase: record.meta.phase ?? '', remediation: Number(record.meta.remediation ?? 0) || 0,
+    checkout: checkout.path, branch: checkout.branch, main: checkout.main, flowName,
+    flow: { nodes: graph.nodes.map(({ instructions, limits, ...node }) => node), edges: graph.edges },
+    runFiles: Object.fromEntries(runFiles(graph)),
+    agents: Object.fromEntries(graph.nodes.filter((node) => node.type === 'agent' && node.agent).map((node) => {
+      const agent = byName.get(node.agent as string);
+      return [node.id, { name: node.agent, tier: agent?.tier ?? '', model: agent?.models.claude ?? '', portrait: portraitOf(node.agent as string, agent?.portrait, node.mode) }];
+    })),
+    models: isRecordValue(config.models) ? config.models : null,
+    events: readEvents(checkout.path, id),
+    runs: existsSync(dir) ? readdirSync(dir).filter((file) => /^\d\d-.+\.md$/.test(file)).map((file) => ({ file: file.slice(0, -3), at: new Date(mtime(join(dir, file))).toISOString() })) : [],
+    usage: readUsage(checkout.path, id).map((row) => ({ run: row.run, model: row.model, tokens: totalTokens(row) })),
+    history: historyOf(record.markdown),
+    now: new Date().toISOString(),
+  };
+}
+const isRecordValue = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+/** Changes when anything the snapshot reads changes: cheap enough to poll. */
+export function liveSignature(root: string, checkoutPath: string, id: string): string {
+  const checkout = findCheckout(root, checkoutPath);
+  const dir = runsDir(checkout.path, id);
+  const files = existsSync(dir) ? readdirSync(dir).sort().map((file) => `${file}:${mtime(join(dir, file))}`) : [];
+  return [mtime(join(checkout.path, '.ia-core', 'issues', `${id}.md`)), mtime(join(checkout.path, 'ia-core.json')), ...files].join('|');
+}
+
+/** The read-only "Ao vivo" page; served beside the editor. */
+const livePage = (): string => readFileSync(join(coreRoot(), 'templates', 'studio', 'live.html'), 'utf8');
+
 /** The HTTP server (not yet listening), so tests can drive it on an ephemeral port. */
 export function studioServer(root: string): Server {
   const html = readFileSync(join(coreRoot(), 'templates', 'studio', 'index.html'), 'utf8');
@@ -467,6 +591,31 @@ export function studioServer(root: string): Server {
     if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) return json(403, { error: 'origem não permitida' });
     if (req.method === 'GET' && url.pathname === '/') return send(200, 'text/html; charset=utf-8', html);
     if (req.method === 'GET' && url.pathname === '/api/state') { try { return json(200, studioState(root)); } catch (error) { return json(500, { error: (error as Error).message }); } }
+    if (req.method === 'GET' && url.pathname === '/live') { try { return send(200, 'text/html; charset=utf-8', livePage()); } catch (error) { return send(500, 'text/plain; charset=utf-8', (error as Error).message); } }
+    if (req.method === 'GET' && url.pathname === '/api/live') { try { return json(200, { issues: liveIssues(root) }); } catch (error) { return json(500, { error: (error as Error).message }); } }
+    if (req.method === 'GET' && url.pathname === '/api/live/issue') {
+      try { return json(200, liveSnapshot(root, url.searchParams.get('wt') ?? '', url.searchParams.get('id') ?? '')); } catch (error) { return json(400, { error: (error as Error).message }); }
+    }
+    if (req.method === 'GET' && url.pathname === '/api/live/stream') {
+      // Server-sent events: a full snapshot whenever something the snapshot reads changes, a comment every ~15 s to keep the line open.
+      const wt = url.searchParams.get('wt') ?? '';
+      const id = url.searchParams.get('id') ?? '';
+      try { if (!issueRecord(findCheckout(root, wt).path, id)) throw new Error(`issue ${id} não encontrada`); } catch (error) { return json(400, { error: (error as Error).message }); }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' });
+      let last = '';
+      let quiet = 0;
+      const tick = (): void => {
+        try {
+          const signature = liveSignature(root, wt, id);
+          if (signature !== last) { last = signature; quiet = 0; res.write(`event: snapshot\ndata: ${JSON.stringify(liveSnapshot(root, wt, id))}\n\n`); }
+          else if (++quiet % 20 === 0) res.write(': ping\n\n');
+        } catch (error) { res.write(`event: problem\ndata: ${JSON.stringify({ error: (error as Error).message })}\n\n`); }
+      };
+      tick();
+      const timer = setInterval(tick, 750);
+      req.on('close', () => clearInterval(timer));
+      return;
+    }
     if (req.method === 'GET' && url.pathname === '/api/preview') { try { return json(200, previewSkill(root, url.searchParams.get('name') ?? 'default')); } catch (error) { return json(400, { error: (error as Error).message }); } }
     if (req.method === 'GET' && url.pathname === '/api/export') {
       try {

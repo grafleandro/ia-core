@@ -162,6 +162,43 @@ test('shellDenial matches whole git commands, not text that mentions them', () =
   for (const command of ['git status', 'git commit -m "docs: explain git push"', 'echo "git reset --hard"', 'git checkout -b issue/WI-001', 'git restore --staged src/a.js', 'git branch -d merged', 'git clean -n', 'git log --oneline', 'node .ia-core/bin/ia-core.mjs usage --issue WI-001', 'grep -r bypass src']) assert.equal(shellDenial(command), null, command);
 });
 
+test('live: hooks record start, tool, stop and wait events for the Studio "Ao vivo" tab', () => workspace((project, tmp) => {
+  install(project, { enforcement: { mode: 'block' } });
+  record(project, 'WI-001');
+  const events = () => { const file = join(project, '.ia-core', 'runs', 'WI-001', 'events.jsonl'); return existsSync(file) ? read(file).trim().split('\n').map((line) => JSON.parse(line)) : []; };
+  const agent = { agent_id: 'a1', agent_type: 'ia-architect' };
+
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: join(project, 'src', 'a.js') }, ...agent });
+  assert.deepEqual(events(), [], 'no tool event before the pipeline handed out a run file');
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: { subagent_type: 'ia-architect', prompt: 'Plan WI-001. Run file: .ia-core/runs/WI-001/01-architect.md' } });
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Agent', tool_input: { subagent_type: 'ia-x', prompt: 'Run file: .ia-core/runs/WI-404/01-x.md' } });
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: join(project, 'src', 'a.js') }, ...agent });
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Grep', tool_input: { pattern: 'exportCsv' }, ...agent });
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'API_KEY=s3cret npm test -- --token abc' }, ...agent });
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: join(project, 'src', 'b.js') } });
+  hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: join(project, 'src', 'a.js') }, ...agent });
+
+  const transcript = join(tmp, 'agent-a1.jsonl');
+  writeFileSync(transcript, [user('Plan WI-001. Run file: .ia-core/runs/WI-001/01-architect.md End with `Result: ok | duvidas`'), call('x1', 'claude-opus-5', [1, 1, 0, 0])].join('\n'));
+  hook(project, { hook_event_name: 'SubagentStop', session_id: 's1', agent_transcript_path: transcript, last_assistant_message: 'Plano pronto.\nResult: duvidas', ...agent });
+  hook(project, { hook_event_name: 'Stop', session_id: 's1' });
+
+  const rows = events();
+  assert.deepEqual(rows.map((row) => row.ev), ['start', 'tool', 'tool', 'tool', 'tool', 'stop', 'wait']);
+  assert.deepEqual(rows[0], { v: 1, at: rows[0].at, ev: 'start', run: '01-architect', agent: 'ia-architect' });
+  assert.deepEqual(rows.slice(1, 5).map((row) => [row.tool, row.arg, row.agentId]), [['Read', 'src/a.js', 'a1'], ['Grep', 'exportCsv', 'a1'], ['Bash', 'npm test', 'a1'], ['Write', 'src/a.js', 'a1']], 'paths relative to the project; a shell command keeps only its program: no secrets, no arguments');
+  assert.deepEqual([rows[5].run, rows[5].result, rows[5].agentId], ['01-architect', 'duvidas', 'a1'], 'the stop carries the Result line the agent ended with');
+  assert.ok(!existsSync(join(project, '.ia-core', 'runs', 'WI-404')), 'a run file of an unknown issue records nothing');
+  assert.equal(JSON.parse(read(project, '.ia-core', 'runs', '.live.json')).id, 'WI-001');
+  assert.match(read(project, '.ia-core', 'issues', 'WI-001.md'), /status: in-progress/, 'recording never touches the record');
+
+  record(project, 'WI-001', { status: 'ready-for-human-review', phase: 'handoff' });
+  hook(project, { hook_event_name: 'Stop', session_id: 's1' });
+  assert.equal(events().length, 7, 'a finished issue no longer waits for anyone');
+  writeFileSync(join(project, '.ia-core', 'runs', '.live.json'), '{not json');
+  assert.equal(hook(project, { hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: 'x' }, ...agent }), '', 'a broken pointer fails open, silently');
+}));
+
 test('PreToolUse guard: block mode needs an approved issue before product files change', () => workspace((project, tmp) => {
   install(project);
   const edit = (file, tool = 'Write') => ({ hook_event_name: 'PreToolUse', tool_name: tool, tool_input: tool === 'NotebookEdit' ? { notebook_path: file } : { file_path: file }, cwd: project });

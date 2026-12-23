@@ -88,7 +88,7 @@ export function issueRecords(root: string): IssueRecord[] {
     return { id: meta.id ?? basename(file, '.md'), file: join(directory, file), markdown, meta };
   });
 }
-function issueRecord(root: string, id: string): IssueRecord | null {
+export function issueRecord(root: string, id: string): IssueRecord | null {
   if (!/^[\w.-]+$/.test(id) || /^\.+$/.test(id)) return null;
   const file = join(root, '.ia-core', 'issues', `${id}.md`);
   if (!existsSync(file)) return null;
@@ -233,8 +233,77 @@ function recordSubagent(root: string, payload: Record<string, unknown>): void {
     const { calls, run: ref } = readTranscript(file);
     const session = String(payload.session_id ?? '');
     if (ref) recordCalls(root, ref.id, calls, { key: `${session}:${String(payload.agent_id ?? ref.file)}`, run: ref.file, agent: String(payload.agent_type ?? ''), session });
+    if (ref && issueRecord(root, ref.id)) { try { liveStop(root, payload, ref, readFileSync(file, 'utf8').slice(-20000)); } catch { /* the animation is optional */ } }
   }
   recordSession(root, payload);
+}
+
+// ---------------------------------------------------------------- live: what the Studio "Ao vivo" tab animates
+// Append-only `.ia-core/runs/<ID>/events.jsonl`, local to the clone (never versioned). Only records, never blocks.
+//   start — the orchestrator hands a run file to a subagent (PreToolUse on the Agent tool)
+//   tool  — a subagent uses a tool (PreToolUse inside a subagent: payload carries agent_id / agent_type)
+//   stop  — a subagent finished (SubagentStop), with the `Result:` it ended its report with
+//   wait  — the main turn ended while the issue is still open: the pipeline waits for the human
+export type LiveEvent = { v: 1; at: string; ev: 'start' | 'tool' | 'stop' | 'wait'; run?: string; agent?: string; agentId?: string; tool?: string; arg?: string; result?: string };
+const LIVE_POINTER = ['.ia-core', 'runs', '.live.json'];
+const LIVE_HOURS = 12;
+export function eventsFile(root: string, id: string): string { return join(root, '.ia-core', 'runs', id, 'events.jsonl'); }
+function appendEvent(root: string, id: string, event: Omit<LiveEvent, 'v' | 'at'>): void {
+  const file = eventsFile(root, id);
+  mkdirSync(dirname(file), { recursive: true });
+  const row: Record<string, unknown> = { v: 1, at: new Date().toISOString() };
+  for (const [key, value] of Object.entries(event)) if (value !== undefined && value !== '') row[key] = value;
+  appendFileSync(file, `${JSON.stringify(row)}\n`, 'utf8');
+}
+/** The issue a pipeline last handed work for in this clone, if recent and still recorded. */
+function liveIssueId(root: string): string | null {
+  try {
+    const pointer = readJson<{ id?: unknown; at?: unknown }>(join(root, ...LIVE_POINTER));
+    const id = typeof pointer.id === 'string' ? pointer.id : '';
+    if (id && Date.now() - Date.parse(String(pointer.at)) < LIVE_HOURS * 3600 * 1000 && issueRecord(root, id)) return id;
+  } catch { /* no live issue */ }
+  return null;
+}
+/** What the balloon shows: a project path, a search pattern, a skill, or only the program of a shell command (its arguments may hold secrets). */
+function toolArg(root: string, tool: string, input: Record<string, unknown>): string {
+  const clip = (text: string): string => text.length > 80 ? `${text.slice(0, 79)}…` : text;
+  const file = input.file_path ?? input.notebook_path ?? input.path;
+  if (['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(tool) && typeof file === 'string') {
+    const path = slash(relative(root, resolve(root, file)));
+    return clip(path.startsWith('..') || isAbsolute(path) ? basename(file) : path);
+  }
+  if (tool === 'Grep' || tool === 'Glob') return clip(String(input.pattern ?? ''));
+  if (tool === 'Skill') return clip(String(input.skill ?? input.name ?? ''));
+  if (tool === 'Bash' || tool === 'PowerShell') return String(input.command ?? '').trim().replace(/^(?:[A-Za-z_]\w*=\S*\s+)*/, '').split(/\s+/).slice(0, 2).join(' ').replace(/[^\w ./:@+-]/g, '').slice(0, 40);
+  return '';
+}
+function livePreTool(root: string, payload: Record<string, unknown>): void {
+  const tool = String(payload.tool_name ?? '');
+  const input = isRecord(payload.tool_input) ? payload.tool_input : {};
+  if (tool === 'Agent' || tool === 'Task') {
+    const ref = String(input.prompt ?? '').match(RUN_REF);
+    if (!ref || !issueRecord(root, ref[1])) return;
+    appendEvent(root, ref[1], { ev: 'start', run: ref[2], agent: String(input.subagent_type ?? '') });
+    const pointer = join(root, ...LIVE_POINTER);
+    mkdirSync(dirname(pointer), { recursive: true });
+    writeFileSync(pointer, `${JSON.stringify({ id: ref[1], at: new Date().toISOString() })}\n`, 'utf8');
+    return;
+  }
+  // The orchestrator's own tool calls carry no agent_id: only subagents animate a station.
+  if (typeof payload.agent_id !== 'string' || !payload.agent_id) return;
+  const id = liveIssueId(root);
+  if (id) appendEvent(root, id, { ev: 'tool', agent: String(payload.agent_type ?? ''), agentId: payload.agent_id, tool, arg: toolArg(root, tool, input) });
+}
+const RESULT_LINE = /Result:\s*`?([a-z0-9][a-z0-9_-]{0,23})/gi;
+function liveStop(root: string, payload: Record<string, unknown>, ref: { id: string; file: string }, transcript: string): void {
+  const text = typeof payload.last_assistant_message === 'string' && payload.last_assistant_message ? payload.last_assistant_message : transcript;
+  const result = [...text.matchAll(RESULT_LINE)].at(-1)?.[1]?.toLowerCase();
+  appendEvent(root, ref.id, { ev: 'stop', run: ref.file, agent: String(payload.agent_type ?? ''), agentId: typeof payload.agent_id === 'string' ? payload.agent_id : undefined, result });
+}
+function liveWait(root: string): void {
+  const id = liveIssueId(root);
+  const record = id ? issueRecord(root, id) : null;
+  if (id && record && !FINISHED.includes(record.meta.status)) appendEvent(root, id, { ev: 'wait' });
 }
 
 function priceOf(model: string, pricing: Record<string, Price>): Price | null {
@@ -874,6 +943,7 @@ const EDIT_TOOLS = ['Edit', 'Write', 'MultiEdit', 'NotebookEdit'];
 function deny(reason: string): number { process.stderr.write(`IA-Core: ${reason}\n`); return 2; }
 
 function preToolUse(root: string, payload: Record<string, unknown>): number {
+  try { livePreTool(root, payload); } catch { /* the animation is optional; the guard below is not */ }
   const config = projectConfig(root);
   if (config.enforcement.mode !== 'block') return 0;
   const input = isRecord(payload.tool_input) ? payload.tool_input : {};
@@ -1019,6 +1089,7 @@ function hookCommand(root: string): number {
       case 'PreToolUse': return preToolUse(root, payload);
       case 'SubagentStop': recordSubagent(root, payload); return 0;
       case 'Stop': {
+        try { liveWait(root); } catch { /* the animation is optional */ }
         // Scan the main transcript only while an issue is open or was closed today.
         const now = new Date();
         const today = [now.toISOString().slice(0, 10), new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)];

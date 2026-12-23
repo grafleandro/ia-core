@@ -209,8 +209,9 @@ function agentContent(core: string, root: string, adapter: Adapter, name: string
   const skills = skillsSection(root, adapter, agentSkillNames(match[1]));
   // Claude Code: 'effort' (if the override set it) passes through in the frontmatter; only the model is resolved. The skills line
   // is dropped: Claude Code's own `skills:` field would preload every skill's full text; the prompt lists them for on-demand reading.
+  // `portrait:` is the Studio's (who draws the agent in the live view), never the tool's.
   if (adapter === 'claude') {
-    const front = match[1].replace(/^(?:model-(?:claude|codex|antigravity)|skills):.*(?:\r?\n|$)/gm, '').replace(/^model:\s*\{\{\w+\}\}\s*$/m, `model: ${model || 'inherit'}`).replace(/\s+$/, '');
+    const front = match[1].replace(/^(?:model-(?:claude|codex|antigravity)|skills|portrait):.*(?:\r?\n|$)/gm, '').replace(/^model:\s*\{\{\w+\}\}\s*$/m, `model: ${model || 'inherit'}`).replace(/\s+$/, '');
     return skills ? `---\n${front}\n---\n\n${match[2].trim()}${skills}\n` : source.replace(match[1], front);
   }
   const description = match[1].match(/^description:\s*(.*)$/m)?.[1]?.trim() ?? `IA-Core ${name} role`;
@@ -318,7 +319,7 @@ function readManifest(root: string): { path: string; manifest: Manifest; files: 
 
 const CLAUDE_HOOKS: Array<{ event: string; matcher?: string }> = [
   { event: 'SessionStart' },
-  { event: 'PreToolUse', matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell' },
+  { event: 'PreToolUse', matcher: 'Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Agent|Task|Read|Grep|Glob|Skill' },
   { event: 'SubagentStop', matcher: '^ia-' },
   { event: 'Stop' },
 ];
@@ -353,7 +354,7 @@ export function mergeClaudeSettings(root: string, write: boolean): 'current' | '
   return 'updated';
 }
 /** Per-clone and per-tool setup that is not a managed file: Claude Code hooks, the git commit hook, the local-state ignore file. */
-const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json'];
+const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json', 'runs/.live.json', 'runs/*/events.jsonl'];
 /** Returns true when the Claude Code hooks were (re)installed — a running session only loads them at start. */
 function installGovernance(root: string, adapters: Adapter[]): boolean {
   // Local state: a bypass belongs to one person, and update logs and backups differ on every machine.
@@ -368,7 +369,7 @@ function installGovernance(root: string, adapters: Adapter[]): boolean {
   if (adapters.includes('claude')) {
     const state = mergeClaudeSettings(root, true);
     hooksInstalled = state === 'updated';
-    if (state === 'updated') console.log('Claude Code hooks installed in .claude/settings.json (enforcement guard, usage recording, session resume).');
+    if (state === 'updated') console.log('Claude Code hooks installed in .claude/settings.json (enforcement guard, usage recording, session resume, live view).');
     if (state === 'invalid') console.error('WARNING: .claude/settings.json is not a valid JSON object; IA-Core hooks were not installed. Fix the file and run "update".');
   }
   const hook = installGitHook(root);
