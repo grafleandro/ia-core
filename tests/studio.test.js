@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
+// Aplicar keeps a copy of the flow in the machine library: never the real ~/.ia-core during tests.
+process.env.IA_CORE_HOME = mkdtempSync(join(tmpdir(), 'ia-core-library-'));
 const studio = await import(pathToFileURL(resolve('dist/studio.js')).href);
 const { initializeWorkspace, updateWorkspace } = await import(pathToFileURL(resolve('dist/runtime.js')).href);
 const read = (...p) => readFileSync(join(...p), 'utf8');
@@ -313,4 +316,93 @@ test('Obsidian is a default component: .ia-core is a vault with a home note and 
   updateWorkspace(root);
   assert.ok(existsSync(join(root, '.ia-core', 'IA-Core.md')), 'back on');
   assert.throws(() => studio.setComponent(root, 'notion', true), /componente desconhecido/);
+}));
+
+// ---------------------------------------------------------------- export, import, machine library
+
+function twoProjects(fn) {
+  const tmp = mkdtempSync(join(tmpdir(), 'ia-core-studio-'));
+  try { const a = join(tmp, 'origem'); const b = join(tmp, 'destino'); quiet(() => { initializeWorkspace(a); initializeWorkspace(b); }); fn(a, b); } finally { rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); }
+}
+/** A clone with a new agent (with a skill) before the architect, and the architect overridden. */
+function flowWithAgents(root, name = 'meu-fluxo') {
+  studio.saveAgentOverride(root, 'ia-refinamento', { description: 'Refina o pedido.', tier: 'cheap', tools: ['Read', 'Grep', 'Glob', 'Write'], body: 'Você é o refinador.', skills: ['grill-me'] });
+  studio.saveAgentOverride(root, 'ia-architect', { description: 'Arquiteto.', tier: 'strong', tools: ['Read', 'Grep', 'Glob', 'Write'], body: 'ARQUITETO DO PROJETO' });
+  const flow = studio.cloneFlow(root, name);
+  flow.nodes.push({ id: 'refinamento', type: 'agent', title: 'Refinamento', agent: 'ia-refinamento', outcomes: ['ok'], x: 600, y: 100 });
+  flow.edges = flow.edges.map((edge) => edge.from === 'start' ? { ...edge, to: 'refinamento' } : edge);
+  flow.edges.push({ id: 'r1', from: 'refinamento', outcome: 'ok', to: 'architect' });
+  assert.deepEqual(studio.saveFlow(root, name, flow).filter((issue) => issue.level === 'error'), []);
+  return flow;
+}
+
+test('export carries the flow and the project agents it uses; import brings them into another project', () => twoProjects((a, b) => {
+  flowWithAgents(a);
+  const pack = studio.exportFlow(a, 'meu-fluxo');
+  assert.equal(pack.format, 'ia-core-flow');
+  assert.deepEqual(Object.keys(pack.agents).sort(), ['ia-architect', 'ia-refinamento'], 'new agent + override; untouched IA-Core agents stay out');
+  assert.deepEqual(pack.skills, ['grill-me']);
+  assert.throws(() => studio.exportFlow(a, 'default'), /somente leitura/);
+
+  const result = studio.importFlow(b, JSON.parse(JSON.stringify(pack)));
+  assert.equal(result.name, 'meu-fluxo');
+  assert.deepEqual(result.agentsWritten.sort(), ['ia-architect', 'ia-refinamento']);
+  assert.deepEqual(result.missingSkills, ['grill-me'], 'skills are named, not carried');
+  assert.deepEqual(result.issues.filter((issue) => issue.level === 'error'), []);
+  assert.equal(read(b, '.ia-core', 'agents', 'ia-refinamento.md'), read(a, '.ia-core', 'agents', 'ia-refinamento.md'));
+  studio.selectFlow(b, 'meu-fluxo');
+  quiet(() => studio.applyStudio(b));
+  assert.match(read(b, '.claude', 'skills', 'ia-core-issue', 'SKILL.md'), /## 1\. Refinamento/);
+  assert.match(read(b, '.claude', 'agents', 'ia-architect.md'), /ARQUITETO DO PROJETO/);
+}));
+
+test('import never overwrites silently: same flow name or a different agent stops it with nothing written', () => twoProjects((a, b) => {
+  flowWithAgents(a);
+  const pack = studio.exportFlow(a, 'meu-fluxo');
+  studio.saveAgentOverride(b, 'ia-refinamento', { description: 'Outro.', tier: 'medium', tools: ['Read'], body: 'OUTRO REFINADOR' });
+  assert.throws(() => studio.importFlow(b, pack), /agentes com outro conteúdo: ia-refinamento/);
+  assert.ok(!existsSync(join(b, '.ia-core', 'flows', 'meu-fluxo.json')), 'flow not written');
+  assert.ok(!existsSync(join(b, '.ia-core', 'agents', 'ia-architect.md')), 'no agent written');
+  assert.match(read(b, '.ia-core', 'agents', 'ia-refinamento.md'), /OUTRO REFINADOR/);
+
+  const replaced = studio.importFlow(b, pack, { replaceAgents: true });
+  assert.ok(replaced.agentsWritten.includes('ia-refinamento'));
+  const backups = readdirSync(join(b, '.ia-core', 'agents', '.backup'));
+  assert.equal(backups.length, 1);
+  assert.match(read(b, '.ia-core', 'agents', '.backup', backups[0]), /OUTRO REFINADOR/, 'the replaced agent is kept');
+
+  assert.throws(() => studio.importFlow(b, pack), /já existe um fluxo "meu-fluxo"/);
+  assert.equal(studio.importFlow(b, pack, { as: 'copia' }).name, 'copia');
+  const again = studio.importFlow(b, pack, { replace: true });
+  assert.deepEqual(again.agentsWritten, [], 'identical agents are left alone');
+  assert.ok(studio.studioState(b).flows.find((flow) => flow.name === 'meu-fluxo').history.some((entry) => entry.reason === 'antes-de-importar'), 'the replaced flow is in the history');
+  assert.throws(() => studio.importFlow(b, { format: 'outra-coisa' }), /não é um fluxo exportado/);
+}));
+
+test('Aplicar keeps the flow in the machine library, so a checkout without it (a worktree) can import it', () => twoProjects((a, b) => {
+  flowWithAgents(a, 'lib-fluxo');
+  studio.selectFlow(a, 'lib-fluxo');
+  quiet(() => studio.applyStudio(a));
+  const entry = studio.libraryFlows().find((item) => item.project === 'origem' && item.name === 'lib-fluxo');
+  assert.ok(entry, 'applied flow is in the library');
+  assert.deepEqual(entry.agents.sort(), ['ia-architect', 'ia-refinamento']);
+  assert.ok(studio.studioState(b).library.some((item) => item.name === 'lib-fluxo'), 'every project sees the library');
+  const result = studio.importFromLibrary(b, 'origem', 'lib-fluxo');
+  assert.equal(result.name, 'lib-fluxo');
+  assert.ok(existsSync(join(b, '.ia-core', 'agents', 'ia-refinamento.md')));
+  assert.throws(() => studio.importFromLibrary(b, '../fora', 'lib-fluxo'), /projeto inválido/);
+}));
+
+test('ia-core flow export / import --select / list from the command line', () => twoProjects((a, b) => {
+  flowWithAgents(a, 'cli-fluxo');
+  const cli = (...args) => spawnSync(process.execPath, [resolve('dist/cli.js'), 'flow', ...args], { encoding: 'utf8', env: { ...process.env, IA_CORE_NO_SELF_UPDATE: '1' } });
+  const file = join(a, 'cli-fluxo.ia-flow.json');
+  const exported = cli('export', 'cli-fluxo', '--project', a, '--out', file);
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.match(exported.stdout, /grill-me/);
+  const imported = cli('import', file, '--project', b, '--select');
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(JSON.parse(read(b, 'ia-core.json')).flow, 'cli-fluxo');
+  assert.match(read(b, '.claude', 'skills', 'ia-core-issue', 'SKILL.md'), /flow "cli-fluxo"/);
+  assert.match(cli('list').stdout, /origem\/cli-fluxo/);
 }));

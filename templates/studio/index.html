@@ -105,6 +105,9 @@ textarea.prompt{min-height:220px}
     <button class="btn" id="cloneBtn" title="Copia o fluxo aberto para um novo, editável">⎘ Clonar</button>
     <button class="btn" id="newBtn" title="Fluxo vazio: só Início e Fim">＋ Novo</button>
     <button class="btn danger" id="delBtn">Excluir</button>
+    <button class="btn" id="exportBtn" title="Baixa o fluxo e os agentes dele num arquivo JSON, para levar a outro worktree, clone ou projeto">⤓ Exportar</button>
+    <button class="btn" id="importBtn" title="Traz um fluxo exportado (arquivo .ia-flow.json) para este projeto">⤒ Importar</button>
+    <input type="file" id="importFile" accept=".json,application/json" hidden>
     <div class="sp"></div>
     <span class="badge" id="issuesBadge"></span>
     <button class="btn" id="previewBtn">Prévia do SKILL.md</button>
@@ -302,7 +305,27 @@ function deletedHtml(){
   const d=state.deleted||[];if(!d.length)return "";
   return `<h3>Fluxos excluídos</h3><ul class="hist">${d.map(x=>`<li><span>${esc(x.name)} · ${when(x.last)}</span><button class="btn" data-recover="${esc(x.name)}">Recuperar</button></li>`).join("")}</ul>`;
 }
+function libraryHtml(){
+  const l=state.library||[];
+  return `<h3>Biblioteca desta máquina</h3><div class="hintline">Cada <b>Aplicar</b> e cada <b>Exportar</b> guarda uma cópia do fluxo e dos agentes dele fora do projeto, em <code>~/.ia-core/flows</code>. Serve para levar o fluxo a outro worktree, clone ou projeto, ou para recuperá-lo se a pasta do projeto se perder.</div>${l.length?`<ul class="hist">${l.map(x=>`<li><span>${esc(x.project)}/${esc(x.name)} · ${when(x.exportedAt)}</span><button class="btn" data-libimport="${esc(x.project)}|${esc(x.name)}">Importar</button></li>`).join("")}</ul>`:'<div class="empty">Vazia por enquanto.</div>'}`;
+}
+// Import with the API's conflict answers turned into questions: same flow name → another name or replace; agents that differ → replace them.
+async function importWith(send,suggested){
+  let opts={};
+  for(let tries=0;tries<4;tries++){
+    try{const r=await send(opts);sel=null;await load(r.name);
+      const extra=[r.agentsWritten?.length?`agentes: ${r.agentsWritten.join(", ")}`:"",r.missingSkills?.length?`faltam skills: ${r.missingSkills.join(", ")}`:""].filter(Boolean).join(" · ");
+      toast(`fluxo “${r.name}” importado${extra?" — "+extra:""}. Clique em Aplicar para usar.`,!!r.missingSkills?.length);return;}
+    catch(err){
+      if(/já existe um fluxo/.test(err.message)){
+        const name=(prompt(`Já existe um fluxo “${opts.as||suggested}” neste projeto.\nDigite outro nome, ou deixe o mesmo para substituir (a versão atual vai para o histórico):`,opts.as||suggested)||"").trim();
+        if(!name)return;if(name===(opts.as||suggested))opts={...opts,replace:true};else opts={...opts,as:name};continue;}
+      if(/agentes com outro conteúdo/.test(err.message)){if(!confirm(err.message+"\n\nSubstituir?"))return;opts={...opts,replaceAgents:true};continue;}
+      toast(err.message,true);return;}
+  }
+}
 function bindHistory(){
+  insp.querySelectorAll("[data-libimport]").forEach(b=>b.onclick=()=>{const [project,name]=b.dataset.libimport.split("|");importWith(o=>api("/api/library/import",{project,name,...o}),name);});
   $("#viewBase")?.addEventListener("click",()=>{sel=null;load("default@"+flow.base.version);});
   insp.querySelectorAll("[data-restore]").forEach(b=>b.onclick=async()=>{if(!confirm("Restaurar esta versão? A atual vai para o histórico."))return;try{await flush();await api("/api/flow/restore",{name:flow.name,id:b.dataset.restore});sel=null;await load(flow.name);toast("versão restaurada");}catch(err){toast(err.message,true);}});
   insp.querySelectorAll("[data-recover]").forEach(b=>b.onclick=async()=>{try{await api("/api/flow/restore",{name:b.dataset.recover});sel=null;await load(b.dataset.recover);toast("fluxo recuperado");}catch(err){toast(err.message,true);}});
@@ -320,7 +343,7 @@ function drawInsp(){
       <div class="field"><label class="lbl" for="fRem">Máx. ciclos de remediação</label><input type="number" id="fRem" min="0" max="10" value="${esc(flow.loop?.maxRemediation??3)}" ${dis} style="max-width:100px"><div class="hintline">Um resultado que volta a um passo anterior é um ciclo. Esgotado, o issue para em needs-human-decision.</div></div>
       <div class="field"><label class="lbl" for="fBlock">O que bloqueia (vale como loop)</label><textarea id="fBlock" ${dis} style="min-height:70px">${esc(flow.loop?.blocking||"")}</textarea></div>
       <h3>Validação</h3>${issuesHtml(issues)}
-      ${originHtml()}${historyHtml()}${deletedHtml()}
+      ${originHtml()}${historyHtml()}${deletedHtml()}${libraryHtml()}
       <h3>Componentes do projeto</h3>
       <div class="field"><label class="check"><input type="checkbox" id="cObs" ${state.components?.obsidian?"checked":""}><span>Obsidian: a pasta <code>.ia-core</code> vira um vault, com painel dos issues</span></label>
       <div class="hintline">Vale para o projeto inteiro, não só para este fluxo. Clique em <b>Aplicar</b> para instalar ou remover os arquivos.</div></div>`;
@@ -462,6 +485,15 @@ $("#flowSel").onchange=e=>{sel=null;load(e.target.value);};
 $("#cloneBtn").onclick=async()=>{const name=(prompt(`Nome do novo fluxo (cópia de “${flow.name}”):`,"meu-fluxo")||"").trim();if(!name)return;try{await api("/api/clone",{name,from:flow.name});sel=null;await load(name);toast("clonado — agora editável");}catch(err){toast(err.message,true);}};
 $("#newBtn").onclick=async()=>{const name=(prompt("Nome do fluxo vazio:","novo-fluxo")||"").trim();if(!name)return;try{await api("/api/new",{name});sel=null;await load(name);toast("fluxo criado: adicione blocos e ligue as saídas");}catch(err){toast(err.message,true);}};
 $("#delBtn").onclick=async()=>{if(ro())return;if(!confirm(`Excluir o fluxo “${flow.name}”?${flow.name===state.selected?" Ele está em uso: o /ia-core-issue volta para o default.":""}`))return;try{clearTimeout(saveTimer);saveTimer=null;await api("/api/delete",{name:flow.name});sel=null;flow=null;await load();toast("fluxo excluído");}catch(err){toast(err.message,true);}};
+$("#exportBtn").onclick=async()=>{
+  if(!flow||flow.name==="default"||flow.baseline){toast("o default é do IA-Core: clone para ter um fluxo seu e exportá-lo",true);return;}
+  try{await flush();const pack=await api("/api/export?name="+encodeURIComponent(flow.name));
+    const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(pack,null,2)+"\n"],{type:"application/json"}));a.download=`${flow.name}.ia-flow.json`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    await load(flow.name);toast(`exportado com ${Object.keys(pack.agents).length} agente(s) — cópia também na biblioteca`);}catch(err){toast(err.message,true);}};
+$("#importBtn").onclick=()=>{$("#importFile").value="";$("#importFile").click();};
+$("#importFile").onchange=async e=>{const file=e.target.files?.[0];if(!file)return;
+  let pack;try{pack=JSON.parse(await file.text());}catch{toast("o arquivo não é um JSON válido",true);return;}
+  await flush();importWith(o=>api("/api/import",{pack,...o}),pack?.flow?.name||"");};
 $("#issuesBadge").onclick=()=>{sel=null;render();drawInsp();};
 $("#previewBtn").onclick=async()=>{try{await flush();const r=await api("/api/preview?name="+encodeURIComponent(flow.name));
   $("#modalTitle").textContent=`SKILL.md do fluxo “${flow.name}”`;$("#modalSub").textContent=flow.readOnly||flow.legacy?"texto curado do IA-Core":"gerado do desenho";$("#modalBody").textContent=r.skill;$("#modal").classList.add("on");$("#modalClose").focus();}catch(err){toast(err.message,true);}};

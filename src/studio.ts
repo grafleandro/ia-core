@@ -5,9 +5,9 @@
 import { createServer, type Server } from 'node:http';
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT_NAMES, COMPONENTS, RUNTIME_VERSION, SKILL_RULE, agentFacts, agentSkillNames, componentsOf, customAgentNames, flowProblem, projectAdapters, selectedFlowName, skillDescription, skillDirs, updateWorkspace, type Component } from './runtime.js';
+import { AGENT_NAMES, COMPONENTS, RUNTIME_VERSION, SKILL_RULE, agentFacts, agentSkillNames, componentsOf, customAgentNames, flowProblem, missingSkills, projectAdapters, selectedFlowName, skillDescription, skillDirs, updateWorkspace, type Component } from './runtime.js';
 import { BASELINE_PREFIX, baselineFlow, baselineVersions, defaultAsGraph, defaultChanges, deletedFlows, flowHistory, flowsDir, recordDefault, restoreFlow, snapshotFlow } from './flowstore.js';
 import { NAME_RULE, PROMPT_LIMITS, isGraphFlow, loadFlow, renderGraphSkill, renderSkill, toGraphFlow, validateFlow, type Flow, type FlowGraph, type FlowIssue } from './flow.js';
 
@@ -105,6 +105,8 @@ export function studioState(root: string): unknown {
       ...baselines.map((flow) => ({ ...flow, readOnly: true, baseline: true, issues: [], base: null, history: [] })),
     ],
     deleted: deletedFlows(root),
+    library: libraryFlows(),
+    libraryProject: libraryProject(root),
     version: RUNTIME_VERSION,
     problem: flowProblem(root) ?? null,
     agents,
@@ -192,7 +194,15 @@ export function selectFlow(root: string, name: string): void {
 }
 
 /** Write an agent under .ia-core/agents — an override of an IA-Core agent, or a new agent — in the frontmatter format the renderer reads. */
-export function saveAgentOverride(root: string, name: string, data: { body: string; tier: string; tools: string[]; description?: string; effort?: string; models?: AgentModels; skills?: string[] }): void {
+export function saveAgentOverride(root: string, name: string, data: AgentInput): void {
+  const text = agentFileText(root, name, data);
+  mkdirSync(join(root, '.ia-core', 'agents'), { recursive: true });
+  writeFileSync(overridePath(root, name), text, 'utf8');
+}
+
+type AgentInput = { body: string; tier: string; tools: string[]; description?: string; effort?: string; models?: AgentModels; skills?: string[] };
+/** The agent file saveAgentOverride writes, validated: also how an imported agent is checked and compared with the project's. */
+function agentFileText(root: string, name: string, data: AgentInput): string {
   if (!NAME_RULE.test(name)) throw new Error(`nome de agente inválido: ${name} (letras minúsculas, números e hífen, 3 a 40)`);
   if (!TIERS.includes(data.tier as Tier)) throw new Error(`tier inválido: ${data.tier} (use ${TIERS.join(', ')})`);
   const effort = data.effort?.trim();
@@ -215,8 +225,7 @@ export function saveAgentOverride(root: string, name: string, data: { body: stri
   if (skills.length > 10) throw new Error('no máximo 10 skills por agente');
   if (skills.length) lines.push(`skills: ${skills.join(', ')}`);
   lines.push('---', '', body, '');
-  mkdirSync(join(root, '.ia-core', 'agents'), { recursive: true });
-  writeFileSync(overridePath(root, name), lines.join('\n'), 'utf8');
+  return lines.join('\n');
 }
 
 /** Drop an agent file: an IA-Core agent goes back to the package version; a studio agent is deleted when no flow uses it. */
@@ -313,13 +322,137 @@ export function applyStudio(root: string): number {
   // Check and update keep the last good rendering of a broken flow; from the studio the human is right here to fix it.
   const problem = flowProblem(root);
   if (problem) throw new Error(problem);
-  return updateWorkspace(root);
+  const code = updateWorkspace(root);
+  // Keep a copy of the applied flow outside the checkout. Best effort: a home folder that cannot be written never blocks Aplicar.
+  const selected = selectedFlowName(root);
+  if (selected !== 'default') { try { saveToLibrary(root, selected); } catch (error) { console.error(`IA-Core studio: cópia na biblioteca não salva: ${(error as Error).message}`); } }
+  return code;
 }
 
 /** Bring back an earlier version of a flow, or a deleted flow (its newest version when `id` is omitted). */
 export function restoreFlowVersion(root: string, name: string, id?: string): Flow {
   checkFlowName(name);
   return restoreFlow(root, name, id);
+}
+
+// ---------------------------------------------------------------- export, import and the machine library
+// A flow lives in one checkout (.ia-core/flows). A worktree, a fresh clone or another project only has it once it is committed
+// there. A pack carries the flow and the project's agent files it uses (new agents and overrides) as one JSON file, so it can be
+// imported anywhere. The machine library (~/.ia-core/flows/<project>/<flow>.json) keeps the pack of every flow applied from
+// the studio, so it outlives the checkout, a reinstall or an uncommitted change.
+
+export const PACK_FORMAT = 'ia-core-flow';
+export interface FlowPack { format: typeof PACK_FORMAT; formatVersion: 1; exportedAt: string; coreVersion: string; project: string; flow: Flow; agents: Record<string, string>; skills: string[] }
+export interface ImportOptions { as?: string; replace?: boolean; replaceAgents?: boolean }
+export interface ImportResult { name: string; agentsWritten: string[]; agentsSame: string[]; missingSkills: string[]; issues: FlowIssue[] }
+
+/** IA_CORE_HOME replaces ~/.ia-core (tests). */
+const libraryRoot = (): string => join(process.env.IA_CORE_HOME || join(homedir(), '.ia-core'), 'flows');
+const LIBRARY_PART = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,99}$/;
+const libraryProject = (root: string): string => { const name = basename(root).replace(/[^A-Za-z0-9._+-]/g, '-').replace(/^[^A-Za-z0-9]+/, ''); return name || 'projeto'; };
+const stamp = (): string => new Date().toISOString().replace(/[:.]/g, '-');
+
+/** A flow of this project as a pack: the flow plus every agent file of the project it uses. The default is not exported. */
+export function exportFlow(root: string, name: string): FlowPack {
+  checkFlowName(name);
+  const path = join(flowsDir(root), `${name}.json`);
+  if (!existsSync(path)) throw new Error(`fluxo não encontrado: ${name}`);
+  const stored = loadFlow(path);
+  const graph = toGraphFlow(stored, defaultGraph());
+  const flow: Flow = { name, version: 2, ...(stored.basedOn ? { basedOn: stored.basedOn } : {}), description: stored.description ?? '', loop: graph.loop, nodes: graph.nodes, edges: graph.edges };
+  const agents: Record<string, string> = {};
+  for (const agent of [...new Set(graph.nodes.map((node) => node.agent).filter((value): value is string => Boolean(value)))].sort()) {
+    if (existsSync(overridePath(root, agent))) agents[agent] = readFileSync(overridePath(root, agent), 'utf8');
+  }
+  const skills = [...new Set(Object.values(agents).flatMap((source) => parseAgent(source).skills))].sort();
+  return { format: PACK_FORMAT, formatVersion: 1, exportedAt: new Date().toISOString(), coreVersion: RUNTIME_VERSION, project: libraryProject(root), flow, agents, skills };
+}
+
+function checkPack(value: unknown): FlowPack {
+  const pack = value as FlowPack;
+  if (!pack || typeof pack !== 'object' || pack.format !== PACK_FORMAT) throw new Error('arquivo não é um fluxo exportado do IA-Core (format "ia-core-flow")');
+  if (pack.formatVersion !== 1) throw new Error(`versão do pacote não suportada: ${String(pack.formatVersion)} (atualize o IA-Core)`);
+  if (!pack.flow || !isGraphFlow(pack.flow)) throw new Error('o pacote não tem um fluxo aberto (nodes/edges)');
+  if (pack.agents !== undefined && (typeof pack.agents !== 'object' || Array.isArray(pack.agents))) throw new Error('agentes inválidos no pacote');
+  return pack;
+}
+
+/**
+ * Bring a pack into this project. Nothing is written when something conflicts: a flow with the same name (unless `replace`) or a
+ * project agent file that differs (unless `replaceAgents`). Replaced flows go to their history; replaced agents to
+ * .ia-core/agents/.backup. The flow is not selected: the human applies it in the studio (or `--select`).
+ */
+export function importFlow(root: string, value: unknown, options: ImportOptions = {}): ImportResult {
+  const pack = checkPack(value);
+  const name = (options.as || String(pack.flow.name ?? '')).trim();
+  checkFlowName(name);
+  const flowPath = join(flowsDir(root), `${name}.json`);
+  if (existsSync(flowPath) && !options.replace) throw new Error(`já existe um fluxo "${name}" neste projeto: importe com outro nome ou substitua (a versão atual vai para o histórico)`);
+  // Validate and normalize every agent first, so a bad or conflicting one leaves the project untouched.
+  const agents = Object.entries(pack.agents ?? {}).map(([agent, source]) => {
+    if (!NAME_RULE.test(agent)) throw new Error(`nome de agente inválido no pacote: ${agent}`);
+    if (typeof source !== 'string') throw new Error(`agente ${agent}: conteúdo inválido no pacote`);
+    let text: string;
+    try { text = agentFileText(root, agent, parseAgent(source)); } catch (error) { throw new Error(`agente ${agent} do pacote: ${(error as Error).message}`); }
+    const current = existsSync(overridePath(root, agent)) ? readFileSync(overridePath(root, agent), 'utf8') : null;
+    return { agent, text, current };
+  });
+  const conflicts = agents.filter((item) => item.current !== null && item.current.replace(/\r\n/g, '\n') !== item.text).map((item) => item.agent);
+  if (conflicts.length && !options.replaceAgents) throw new Error(`o projeto já tem estes agentes com outro conteúdo: ${conflicts.join(', ')} — importe substituindo os agentes (os atuais vão para .ia-core/agents/.backup)`);
+  const written: string[] = [];
+  const same: string[] = [];
+  for (const item of agents) {
+    if (item.current !== null && item.current.replace(/\r\n/g, '\n') === item.text) { same.push(item.agent); continue; }
+    if (item.current !== null) {
+      const backup = join(root, '.ia-core', 'agents', '.backup');
+      mkdirSync(backup, { recursive: true });
+      writeFileSync(join(backup, `${item.agent}.${stamp()}.md`), item.current, 'utf8');
+    }
+    mkdirSync(join(root, '.ia-core', 'agents'), { recursive: true });
+    writeFileSync(overridePath(root, item.agent), item.text, 'utf8');
+    written.push(item.agent);
+  }
+  if (existsSync(flowPath)) snapshotFlow(root, name, 'antes-de-importar');
+  const issues = saveFlow(root, name, { ...pack.flow, name });
+  return { name, agentsWritten: written, agentsSame: same, missingSkills: missingSkills(root, pack.skills ?? []), issues };
+}
+
+/** Write a pack into the machine library. Returns the file path. */
+export function saveToLibrary(root: string, name: string): string {
+  const pack = exportFlow(root, name);
+  const dir = join(libraryRoot(), pack.project);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `${name}.json`);
+  writeFileSync(path, `${JSON.stringify(pack, null, 2)}\n`, 'utf8');
+  return path;
+}
+
+export interface LibraryEntry { project: string; name: string; exportedAt: string; coreVersion: string; agents: string[]; path: string }
+/** Every pack in the machine library, newest first. Unreadable files are skipped. */
+export function libraryFlows(): LibraryEntry[] {
+  const base = libraryRoot();
+  if (!isDir(base)) return [];
+  const out: LibraryEntry[] = [];
+  for (const project of readdirSync(base)) {
+    if (!LIBRARY_PART.test(project) || !isDir(join(base, project))) continue;
+    for (const file of readdirSync(join(base, project))) {
+      if (!file.endsWith('.json')) continue;
+      try {
+        const pack = checkPack(JSON.parse(readFileSync(join(base, project, file), 'utf8')));
+        out.push({ project, name: file.slice(0, -5), exportedAt: pack.exportedAt, coreVersion: pack.coreVersion, agents: Object.keys(pack.agents ?? {}), path: slash(join(base, project, file)) });
+      } catch { /* not a pack */ }
+    }
+  }
+  return out.sort((a, b) => b.exportedAt.localeCompare(a.exportedAt));
+}
+
+/** Import a pack from the machine library. */
+export function importFromLibrary(root: string, project: string, name: string, options: ImportOptions = {}): ImportResult {
+  if (!LIBRARY_PART.test(project)) throw new Error(`projeto inválido na biblioteca: ${project}`);
+  checkFlowName(name);
+  const path = join(libraryRoot(), project, `${name}.json`);
+  if (!existsSync(path)) throw new Error(`não está na biblioteca: ${project}/${name}`);
+  return importFlow(root, JSON.parse(readFileSync(path, 'utf8')), options);
 }
 
 /** The HTTP server (not yet listening), so tests can drive it on an ephemeral port. */
@@ -335,6 +468,14 @@ export function studioServer(root: string): Server {
     if (req.method === 'GET' && url.pathname === '/') return send(200, 'text/html; charset=utf-8', html);
     if (req.method === 'GET' && url.pathname === '/api/state') { try { return json(200, studioState(root)); } catch (error) { return json(500, { error: (error as Error).message }); } }
     if (req.method === 'GET' && url.pathname === '/api/preview') { try { return json(200, previewSkill(root, url.searchParams.get('name') ?? 'default')); } catch (error) { return json(400, { error: (error as Error).message }); } }
+    if (req.method === 'GET' && url.pathname === '/api/export') {
+      try {
+        const name = url.searchParams.get('name') ?? '';
+        const pack = exportFlow(root, name);
+        try { saveToLibrary(root, name); } catch { /* the download still works */ }
+        return json(200, pack);
+      } catch (error) { return json(400, { error: (error as Error).message }); }
+    }
     if (req.method === 'POST') {
       if (!String(req.headers['content-type'] ?? '').startsWith('application/json')) return json(415, { error: 'envie application/json' });
       let data = '';
@@ -354,6 +495,9 @@ export function studioServer(root: string): Server {
           if (url.pathname === '/api/skill/install') { return json(200, { ok: true, copied: installSkill(root, name) }); }
           if (url.pathname === '/api/component') { setComponent(root, name, body.on === true); return json(200, { ok: true }); }
           if (url.pathname === '/api/apply') { return json(200, { ok: true, code: applyStudio(root) }); }
+          const importOptions: ImportOptions = { as: body.as ? String(body.as) : undefined, replace: body.replace === true, replaceAgents: body.replaceAgents === true };
+          if (url.pathname === '/api/import') { return json(200, { ok: true, ...importFlow(root, body.pack, importOptions) }); }
+          if (url.pathname === '/api/library/import') { return json(200, { ok: true, ...importFromLibrary(root, String(body.project ?? ''), name, importOptions) }); }
           return json(404, { error: 'not found' });
         } catch (error) { return json(400, { error: (error as Error).message }); }
       });
