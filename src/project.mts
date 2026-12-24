@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.8.0';
+export const VERSION = '0.9.0';
 export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
 
 // ---------------------------------------------------------------- helpers
@@ -91,7 +91,7 @@ export function projectConfig(root: string): ProjectConfig {
 /** Files IA-Core installs or owns: changing them never needs an issue. */
 const TOOLING = ['.ia-core/', '.claude/', '.codex/', '.agents/', 'ia-core.json', 'README.ia-core.md', 'CLAUDE.md', 'AGENTS.md'];
 /** The enforcement machinery itself: in block mode the coding tool may not edit these without a bypass. */
-const PROTECTED = ['.ia-core/bin/', '.claude/settings.json', 'ia-core.json'];
+const PROTECTED = ['.ia-core/bin/', '.claude/settings.json', '.agents/hooks.json', 'ia-core.json'];
 const BYPASS_FILE = '.ia-core/bypass.json';
 const under = (path: string, prefixes: string[]): boolean => prefixes.some((prefix) => prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix || path.startsWith(`${prefix}/`));
 /** True when a project-relative path is outside the pipeline's scope (tooling, or listed in enforcement.exempt). */
@@ -309,7 +309,13 @@ function sessionTranscript(session: string): string | null {
   const base = join(process.env.CLAUDE_CONFIG_DIR ? home(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), '.claude'), 'projects');
   if (!/^[\w.-]+$/.test(session)) return null;
   try { for (const directory of readdirSync(base)) { const file = join(base, directory, `${session}.jsonl`); if (existsSync(file)) return file; } } catch { /* no transcripts here */ }
+  // An Antigravity conversation: its id is the folder name under brain/.
+  for (const brain of agBrains()) { const file = agLog(join(brain, session)); if (file) return file; }
   return null;
+}
+/** The orchestrator's calls in a session transcript of either tool. */
+function sessionCalls(file: string, isIssue: (id: string) => boolean): Call[] {
+  return isAgLog(file) ? readAntigravityTranscript(file, isIssue).calls : readTranscript(file, isIssue).calls;
 }
 /**
  * Recomputes every issue's orchestrator rows with the current attribution rule, from the transcripts still on this
@@ -321,7 +327,7 @@ function rescanUsage(root: string, config: ProjectConfig): number {
   const isIssue = (id: string): boolean => { if (!issues.has(id)) issues.set(id, Boolean(issueRecord(root, id))); return issues.get(id) === true; };
   const sessions = new Map<string, Call[] | null>();
   const callsOf = (session: string): Call[] | null => {
-    if (!sessions.has(session)) { const file = sessionTranscript(session); sessions.set(session, file ? readTranscript(file, isIssue).calls : null); }
+    if (!sessions.has(session)) { const file = sessionTranscript(session); sessions.set(session, file ? sessionCalls(file, isIssue) : null); }
     return sessions.get(session) ?? null;
   };
   let changed = 0; let missing = 0;
@@ -346,6 +352,298 @@ function rescanUsage(root: string, config: ProjectConfig): number {
   }
   console.log(`IA-Core rescan: ${changed} issue(s) corrected${missing ? ` · ${missing} session(s) without a transcript on this machine, left as recorded` : ''}.`);
   return EXIT.ok;
+}
+
+// ---------------------------------------------------------------- Antigravity: transcripts and hooks
+// Antigravity keeps one log per conversation, and every subagent is a conversation of its own:
+//   <app data>/brain/<conversationId>/.system_generated/logs/transcript_full.jsonl   (transcript.jsonl: same lines, long fields cut)
+// One line per step. ("MODEL", "PLANNER_RESPONSE") is one model call: model, input_tokens, cache_read_tokens,
+// output_tokens and all its tool_calls. A main conversation starts with ("USER_EXPLICIT", "USER_INPUT"); a subagent
+// starts with ("SYSTEM", "SYSTEM_MESSAGE") carrying `sender=<parent id>` and the prompt with its run file. The parent can
+// hand the same subagent a new run file later (send_message), which arrives as another SYSTEM_MESSAGE.
+// This is an internal log, not a published format: anything not understood is skipped, never guessed.
+
+const AG_SURFACES = ['antigravity', 'antigravity-cli', 'antigravity-ide'];
+/** Edit and read tools under their current names and the retired ones Antigravity still reports for older agents. */
+const AG_EDIT = ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'];
+const AG_READ = ['read_file', 'view_file'];
+const SENDER = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?=\s)/i;
+const SKILL_FILE = /skills[\\/]+ia-core-issue[\\/]+SKILL\.md$/;
+type AgCall = Call & { run: { id: string; file: string } | null };
+export type AgTranscript = { subagent: boolean; parent: string | null; calls: AgCall[]; last: string };
+
+function agBrains(): string[] { return AG_SURFACES.map((surface) => join(homedir(), '.gemini', surface, 'brain')); }
+/** The log of one conversation folder: the full one when present, else the compact one. */
+function agLog(conversationDir: string): string | null {
+  const logs = join(conversationDir, '.system_generated', 'logs');
+  for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) { const file = join(logs, name); if (existsSync(file)) return file; }
+  return null;
+}
+const isAgLog = (file: string): boolean => /[\\/]\.system_generated[\\/]+logs[\\/]+transcript(?:_full)?\.jsonl$/.test(file);
+/** The conversation id of a log: its folder under brain/. */
+const agConversation = (file: string): string => basename(resolve(dirname(file), '..', '..'));
+/** The compact log stores every argument as JSON text ("TypeName": "\"ia-tester\""); the full log stores values. */
+function agArgs(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') { try { return agArgs(JSON.parse(value)); } catch { return {}; } }
+  if (!isRecord(value)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (typeof item === 'string' && /^\s*["[{]/.test(item)) { try { out[key] = JSON.parse(item); continue; } catch { /* plain text */ } }
+    out[key] = item;
+  }
+  return out;
+}
+function agToolCalls(entry: Record<string, unknown>): Array<{ name: string; args: Record<string, unknown> }> {
+  return Array.isArray(entry.tool_calls) ? entry.tool_calls.filter(isRecord).map((call) => ({ name: String(call.name ?? ''), args: agArgs(call.args) })) : [];
+}
+/** invoke_subagent starts one subagent (Prompt, TypeName) or several (Subagents: [{Prompt, TypeName, Role}]). */
+function agSubagents(args: Record<string, unknown>): Array<{ prompt: string; type: string }> {
+  const list = Array.isArray(args.Subagents) ? args.Subagents.filter(isRecord) : [args];
+  return list.map((item) => ({ prompt: String(item.Prompt ?? item.prompt ?? ''), type: String(item.TypeName ?? item.typeName ?? '') }));
+}
+const agPath = (args: Record<string, unknown>): string => String(args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? '');
+/** The Claude Code tool name and input an Antigravity tool call stands for, so the guard and the live view are one code path. */
+function agAsClaude(name: string, args: Record<string, unknown>): { tool: string; input: Record<string, unknown> } {
+  if (AG_EDIT.includes(name)) return { tool: 'Edit', input: { file_path: agPath(args) } };
+  if (AG_READ.includes(name)) return { tool: 'Read', input: { file_path: agPath(args) } };
+  if (name === 'run_command') return { tool: 'Bash', input: { command: String(args.CommandLine ?? '') } };
+  if (name === 'grep_search') return { tool: 'Grep', input: { pattern: String(args.Query ?? '') } };
+  if (name === 'find_by_name') return { tool: 'Glob', input: { pattern: String(args.Pattern ?? '') } };
+  return { tool: name, input: args };
+}
+function agTokens(entry: Record<string, unknown>): Tokens | null {
+  const fields = [entry.input_tokens, entry.output_tokens, entry.cache_read_tokens];
+  if (fields.every((value) => typeof value !== 'number')) return null;
+  const [input, output, cacheRead] = fields.map((value) => typeof value === 'number' && Number.isFinite(value) ? value : 0);
+  // Gemini caches prefixes implicitly: there is no cache-write count.
+  return { input, output, cacheWrite: 0, cacheRead };
+}
+/** What the human typed: the <USER_REQUEST> part, without the metadata Antigravity appends. */
+const agRequest = (content: string): string => content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/)?.[1] ?? content;
+
+/**
+ * Reads one Antigravity conversation log into one entry per model call.
+ * Subagent: each call belongs to the run file of the last task message it received (first run path in that message).
+ * Main conversation (with `isIssue`): the same claims rule as Claude Code — handing a run file to a subagent or editing
+ * the issue's record claims it; /ia-core-issue starts a run whose calls wait for the first claim; the first human
+ * message after the handoff (`usage --issue <ID> --write`) ends it.
+ */
+export function readAntigravityTranscript(path: string, isIssue?: (id: string) => boolean): AgTranscript {
+  const calls: AgCall[] = [];
+  let subagent: boolean | null = null; let parent: string | null = null;
+  let run: { id: string; file: string } | null = null;
+  // `state.pending` holds the calls of a pipeline run not claimed yet (same rule as readTranscript).
+  const state: { issue: string | null; pending: AgCall[] | null; closing: boolean } = { issue: null, pending: null, closing: false };
+  let last = '';
+  const claim = (id: string): void => { if (state.pending) for (const call of state.pending) call.issue = id; state.pending = null; state.issue = id; state.closing = false; };
+  const start = (): void => { if (!state.pending) { state.issue = null; state.closing = false; state.pending = []; } };
+  for (const line of readFileSync(path, 'utf8').split('\n')) {
+    if (!line.trim()) continue;
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { continue; }
+    if (!isRecord(entry)) continue;
+    const content = typeof entry.content === 'string' ? entry.content : '';
+    if (subagent === null) { subagent = entry.source === 'SYSTEM' && entry.type === 'SYSTEM_MESSAGE'; if (subagent) parent = content.match(SENDER)?.[1] ?? null; }
+    if (entry.source === 'SYSTEM' && entry.type === 'SYSTEM_MESSAGE') {
+      // A task from the parent (sender is a conversation, not one of its background commands).
+      if (subagent && SENDER.test(content)) { const match = content.match(RUN_REF); if (match) { run = { id: match[1], file: match[2] }; last = ''; } }
+      continue;
+    }
+    if (entry.source === 'USER_EXPLICIT' && entry.type === 'USER_INPUT') {
+      if (!subagent && isIssue) {
+        if (state.closing) { state.issue = null; state.closing = false; }
+        if (/ia-core-issue/.test(agRequest(content))) { state.pending = null; start(); }
+      }
+      continue;
+    }
+    if (entry.source !== 'MODEL' || entry.type !== 'PLANNER_RESPONSE') continue;
+    const tokens = agTokens(entry);
+    if (!tokens && typeof entry.status === 'string' && entry.status !== 'DONE') continue; // canceled before the model answered
+    if (content) last = content;
+    if (!subagent && isIssue) {
+      for (const { name, args } of agToolCalls(entry)) {
+        if (name === 'invoke_subagent') {
+          const id = agSubagents(args).map((item) => item.prompt.match(RUN_REF)?.[1]).find(Boolean);
+          if (id && isIssue(id)) claim(id);
+        } else if (AG_EDIT.includes(name)) {
+          const id = agPath(args).match(RECORD_PATH)?.[1];
+          if (id && isIssue(id)) claim(id);
+        } else if (AG_READ.includes(name) && SKILL_FILE.test(agPath(args))) start();
+        else if (name === 'run_command' && state.issue) {
+          const handoff = String(args.CommandLine ?? '').match(HANDOFF_WRITE);
+          if (handoff && (handoff[1] ?? handoff[2]) === state.issue) state.closing = true;
+        }
+      }
+      // A cut tool_calls field (compact log) still names the run file it hands over.
+      if (typeof entry.tool_calls === 'string' && entry.tool_calls.includes('invoke_subagent')) {
+        const id = entry.tool_calls.match(RUN_REF)?.[1];
+        if (id && isIssue(id)) claim(id);
+      }
+    }
+    const model = typeof entry.model === 'string' ? entry.model : '';
+    const call: AgCall = subagent ? { tokens, model, issue: run?.id ?? null, run } : { tokens, model, issue: state.issue, run: null };
+    calls.push(call);
+    if (!subagent && !state.issue && state.pending) state.pending.push(call);
+  }
+  return { subagent: subagent === true, parent, calls, last };
+}
+
+/** The agent type a subagent was started as: the TypeName its parent gave for that run file, else the run file's role. */
+function agAgentType(file: string, parent: string | null, ref: { id: string; file: string }): string {
+  const parentLog = parent ? agLog(resolve(dirname(file), '..', '..', '..', parent)) : null;
+  if (parentLog) {
+    try {
+      for (const line of readFileSync(parentLog, 'utf8').split('\n')) {
+        if (!line.includes('invoke_subagent')) continue;
+        let entry: unknown;
+        try { entry = JSON.parse(line); } catch { continue; }
+        if (!isRecord(entry)) continue;
+        for (const { name, args } of agToolCalls(entry)) {
+          if (name !== 'invoke_subagent') continue;
+          for (const item of agSubagents(args)) { const match = item.prompt.match(RUN_REF); if (match && match[1] === ref.id && match[2] === ref.file && item.type) return item.type; }
+        }
+      }
+    } catch { /* no parent log */ }
+  }
+  return agentOfRun(ref.file);
+}
+/** `02-tester-write` → `ia-tester`, `04-implementer-A` → `ia-implementer`. */
+const agentOfRun = (runFile: string): string => { const role = runFile.replace(/^\d\d-/, '').split(/[-.]/)[0].toLowerCase(); return role ? `ia-${role}` : 'subagent'; };
+
+/**
+ * Records what one Antigravity conversation spent. A subagent's calls go to the run files it was given; a main
+ * conversation's calls go to the issues it claimed, as the orchestrator. Keys match between the Stop hook and the scan
+ * `usage` runs at handoff, so recording twice changes nothing. `only` limits it to one issue.
+ */
+function recordAntigravity(root: string, file: string, conversation: string, only?: string): AgTranscript {
+  const issues = new Map<string, boolean>();
+  const isIssue = (id: string): boolean => { if (!issues.has(id)) issues.set(id, (!only || id === only) && Boolean(issueRecord(root, id))); return issues.get(id) === true; };
+  const log = readAntigravityTranscript(file, isIssue);
+  if (log.subagent) {
+    const byRun = new Map<string, { ref: { id: string; file: string }; calls: Call[] }>();
+    for (const call of log.calls) {
+      if (!call.run || !isIssue(call.run.id)) continue;
+      const key = `${call.run.id}/${call.run.file}`;
+      byRun.set(key, { ref: call.run, calls: [...(byRun.get(key)?.calls ?? []), call] });
+    }
+    for (const { ref, calls } of byRun.values()) recordCalls(root, ref.id, calls, { key: `${conversation}:${ref.file}`, run: ref.file, agent: agAgentType(file, log.parent, ref), session: log.parent ?? conversation });
+  } else {
+    const byIssue = new Map<string, Call[]>();
+    for (const call of log.calls) if (call.issue) byIssue.set(call.issue, [...(byIssue.get(call.issue) ?? []), call]);
+    for (const [id, calls] of byIssue) recordCalls(root, id, calls, { key: `${conversation}:main`, run: ORCHESTRATOR_RUN, agent: 'orchestrator', session: conversation });
+  }
+  return log;
+}
+/**
+ * At handoff: the Antigravity conversations touched since the issue started, recorded for that issue. A backstop for
+ * a machine without the hooks; inside the run_command sandbox the folders may be unreadable, and then the rows the
+ * hooks wrote are what counts. Returns how many conversations had calls for the issue.
+ */
+function scanAntigravity(root: string, id: string, sinceMs: number): number {
+  let found = 0;
+  for (const brain of agBrains()) {
+    let names: string[]; try { names = readdirSync(brain); } catch { continue; }
+    for (const name of names) {
+      const file = agLog(join(brain, name));
+      if (!file) continue;
+      // Attribution comes from claims and run files, so the window only skips old logs: a day of slack loses nothing.
+      try { if (statSync(file).mtimeMs < sinceMs - 24 * 3600 * 1000) continue; } catch { continue; }
+      try {
+        const log = recordAntigravity(root, file, name, id);
+        if (log.calls.some((call) => call.issue === id)) found += 1;
+      } catch { /* unreadable log */ }
+    }
+  }
+  return found;
+}
+/** The log a hook payload points to: the full one next to `transcriptPath`, when there is one. */
+function agPayloadLog(payload: Record<string, unknown>): string | null {
+  if (typeof payload.artifactDirectoryPath === 'string' && payload.artifactDirectoryPath) { const file = agLog(home(payload.artifactDirectoryPath)); if (file) return file; }
+  const path = typeof payload.transcriptPath === 'string' ? home(payload.transcriptPath) : '';
+  if (!path) return null;
+  const full = path.replace(/transcript\.jsonl$/, 'transcript_full.jsonl');
+  return existsSync(full) ? full : existsSync(path) ? path : null;
+}
+/** A subagent's current run file, read without parsing the whole log. */
+function agCurrentRun(file: string): { id: string; file: string } | null {
+  let run: { id: string; file: string } | null = null;
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      if (!line.includes('SYSTEM_MESSAGE')) continue;
+      let entry: unknown;
+      try { entry = JSON.parse(line); } catch { continue; }
+      if (!isRecord(entry) || entry.type !== 'SYSTEM_MESSAGE' || typeof entry.content !== 'string' || !SENDER.test(entry.content)) continue;
+      const match = entry.content.match(RUN_REF);
+      if (match) run = { id: match[1], file: match[2] };
+    }
+  } catch { /* no log */ }
+  return run;
+}
+const agIsSubagent = (payload: Record<string, unknown>): boolean => {
+  const conversation = String(payload.conversationId ?? ''); const top = String(payload.rootConversationId ?? '');
+  if (conversation && top) return conversation !== top;
+  const file = agPayloadLog(payload);
+  if (!file) return false;
+  try { const first = JSON.parse(readFileSync(file, 'utf8').split('\n', 1)[0]); return isRecord(first) && first.type === 'SYSTEM_MESSAGE'; } catch { return false; }
+};
+
+/** PreToolUse in Antigravity: the same guard and live events as Claude Code, answered as JSON on stdout. */
+function agPreToolUse(root: string, payload: Record<string, unknown>): Record<string, unknown> {
+  const toolCall = isRecord(payload.toolCall) ? payload.toolCall : {};
+  const name = String(toolCall.name ?? ''); const args = agArgs(toolCall.args);
+  const conversation = String(payload.conversationId ?? '');
+  const { tool, input } = agAsClaude(name, args);
+  const subagent = agIsSubagent(payload);
+  let warning: string | null = null;
+  try {
+    if (subagent) {
+      const log = agPayloadLog(payload);
+      const run = log ? agCurrentRun(log) : null;
+      if (run && issueRecord(root, run.id)) appendEvent(root, run.id, { ev: 'tool', run: run.file, agent: agentOfRun(run.file), agentId: conversation, tool, arg: toolArg(root, tool, input) });
+    } else if (name === 'invoke_subagent') {
+      const transcript = agPayloadLog(payload) ?? '';
+      for (const item of agSubagents(args)) {
+        const claude = { tool_name: 'Agent', tool_input: { prompt: item.prompt, subagent_type: item.type || agentOfRun(item.prompt.match(RUN_REF)?.[2] ?? '') }, session_id: conversation, transcript_path: transcript };
+        livePreTool(root, claude);
+        warning = warning ?? orchestratorWarning(root, claude);
+      }
+    }
+  } catch { /* the animation and the warning are optional */ }
+  const reason = toolDenial(root, tool, input);
+  if (reason) return { decision: 'deny', reason: `IA-Core: ${reason}` };
+  return warning ? { decision: 'allow', reason: warning } : { decision: 'allow' };
+}
+/** Stop in Antigravity: every conversation, subagents included, ends its own loop with a Stop. */
+function agStop(root: string, payload: Record<string, unknown>): void {
+  const file = agPayloadLog(payload);
+  if (!file) return;
+  const conversation = String(payload.conversationId ?? '') || agConversation(file);
+  if (!agIsSubagent(payload)) {
+    try { liveWait(root); } catch { /* the animation is optional */ }
+    if (!issueOpenOrToday(root)) return;
+  }
+  const log = recordAntigravity(root, file, conversation);
+  const ref = log.subagent ? log.calls.at(-1)?.run : null;
+  if (!ref || !issueRecord(root, ref.id)) return;
+  try {
+    // A subagent may stop more than once (it waits for its parent, then works again): one stop per run file.
+    const events = existsSync(eventsFile(root, ref.id)) ? readFileSync(eventsFile(root, ref.id), 'utf8') : '';
+    if (events.split('\n').some((line) => line.includes('"ev":"stop"') && line.includes(`"run":${JSON.stringify(ref.file)}`) && line.includes(`"agentId":${JSON.stringify(conversation)}`))) return;
+    const result = [...log.last.matchAll(RESULT_LINE)].at(-1)?.[1]?.toLowerCase();
+    appendEvent(root, ref.id, { ev: 'stop', run: ref.file, agent: agAgentType(file, log.parent, ref), agentId: conversation, result });
+  } catch { /* the animation is optional */ }
+}
+/** Entry point for Antigravity hooks: always exit 0 with JSON on stdout (anything else is logged and ignored). */
+function antigravityHook(root: string, payload: Record<string, unknown>): void {
+  let answer: Record<string, unknown> = {};
+  try {
+    switch (payload.hookEventName) {
+      case 'SessionStart': { const lines = sessionLines(root); if (lines.length) answer = { injectSteps: [{ systemMessage: { systemMessage: lines.join('\n') } }] }; break; }
+      case 'PreToolUse': answer = agPreToolUse(root, payload); break;
+      case 'Stop': agStop(root, payload); break;
+    }
+  } catch { answer = payload.hookEventName === 'PreToolUse' ? { decision: 'allow' } : {}; }
+  process.stdout.write(`${JSON.stringify(answer)}\n`);
 }
 
 // ---------------------------------------------------------------- live: what the Studio "Ao vivo" tab animates
@@ -714,12 +1012,15 @@ function usageCommand(root: string, options: Options): number {
 
   const record = issueRecord(root, id);
   if (!record) { console.error(`No issue record for ${id} in ${slash(join(root, '.ia-core', 'issues'))}`); return EXIT.error; }
+  // Antigravity conversation logs on this machine (the hooks already recorded them when installed; same keys, no double count).
+  const since = issueSince(root, id);
+  const agConversations = scanAntigravity(root, id, since);
   const usage = issueUsage(root, id, config);
   const budget = issueBudget(record, config);
   const limits = limitViolations(root, usage.rows);
   const over = (budget > 0 && usage.tokens >= budget) || limits.length > 0;
-  // Antigravity leaves no cost/output tokens; capture its context-token ledger separately (opportunistic — no-op without it).
-  const context = captureAntigravity(root, id, issueSince(root, id), options.flags.has('write'));
+  // Older Antigravity builds keep no conversation log: then only the context ledger of its SQLite DBs is left.
+  const context = agConversations ? [] : captureAntigravity(root, id, since, options.flags.has('write'));
   if (options.flags.has('write')) {
     let markdown = record.markdown;
     const values: Record<string, string> = {};
@@ -749,7 +1050,7 @@ function usageCommand(root: string, options: Options): number {
     const note = orchestratorNote(usage.rows, config);
     if (note) console.log(`IA-Core note · ${note}`);
     if (context.length) console.log(`IA-Core context ${id}: Antigravity ${compact(contextPeak(context))} tokens de contexto (pico) · ${context.length} conversa(s) · ${contextModels(context).join(', ') || 'modelo desconhecido'} · contabilidade de contexto, não custo`);
-    else if (!usage.rows.length) console.log(`IA-Core usage ${id}: não medido. Só o Claude Code mede tokens (via hooks). O plugin do Antigravity não grava uso em disco, então não é medido; outras ferramentas ainda não.`);
+    else if (!usage.rows.length) console.log(`IA-Core usage ${id}: não medido. Claude Code e Antigravity gravam o uso pelos hooks que o \`ia-core update\` instala (e no handoff este comando lê os logs de conversa do Antigravity desta máquina); o Codex ainda não é medido.`);
   }
   return over ? EXIT.overBudget : EXIT.ok;
 }
@@ -1069,27 +1370,31 @@ function preToolUse(root: string, payload: Record<string, unknown>): number {
     const warning = orchestratorWarning(root, payload);
     if (warning) process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', additionalContext: warning } })}\n`);
   } catch { /* a warning is optional */ }
+  const reason = toolDenial(root, String(payload.tool_name ?? ''), isRecord(payload.tool_input) ? payload.tool_input : {});
+  return reason ? deny(reason) : 0;
+}
+/** Why block mode refuses this tool call, or null. Tool names and inputs as Claude Code gives them. */
+function toolDenial(root: string, tool: string, input: Record<string, unknown>): string | null {
   const config = projectConfig(root);
-  if (config.enforcement.mode !== 'block') return 0;
-  const input = isRecord(payload.tool_input) ? payload.tool_input : {};
-  if (payload.tool_name === 'Bash' || payload.tool_name === 'PowerShell') {
+  if (config.enforcement.mode !== 'block') return null;
+  if (tool === 'Bash' || tool === 'PowerShell') {
     const reason = shellDenial(String(input.command ?? ''));
-    if (!reason) return 0;
-    return reason.startsWith('a bypass') || !activeBypass(root) ? deny(`blocked — ${reason}.`) : 0;
+    if (!reason) return null;
+    return reason.startsWith('a bypass') || !activeBypass(root) ? `blocked — ${reason}.` : null;
   }
-  if (!EDIT_TOOLS.includes(String(payload.tool_name))) return 0;
+  if (!EDIT_TOOLS.includes(tool)) return null;
   const file = input.file_path ?? input.notebook_path;
-  if (typeof file !== 'string' || !file) return 0;
+  if (typeof file !== 'string' || !file) return null;
   const path = slash(relative(root, resolve(root, file)));
-  if (path.startsWith('..') || isAbsolute(path)) return 0; // outside the project: temporary material, other checkouts
-  if (path === BYPASS_FILE) return deny('blocked — a bypass is a human decision: the human runs `node .ia-core/bin/ia-core.mjs bypass "<reason>"` in their own terminal.');
+  if (path.startsWith('..') || isAbsolute(path)) return null; // outside the project: temporary material, other checkouts
+  if (path === BYPASS_FILE) return 'blocked — a bypass is a human decision: the human runs `node .ia-core/bin/ia-core.mjs bypass "<reason>"` in their own terminal.';
   const bypass = activeBypass(root);
-  if (under(path, PROTECTED)) return bypass ? 0 : deny(`blocked — ${path} belongs to the IA-Core enforcement setup. The human changes it, or opens a bypass.`);
-  if (isExempt(path, config) || bypass) return 0;
+  if (under(path, PROTECTED)) return bypass ? null : `blocked — ${path} belongs to the IA-Core enforcement setup. The human changes it, or opens a bypass.`;
+  if (isExempt(path, config) || bypass) return null;
   const { active, pending } = activeIssue(root);
-  if (active) return 0;
-  if (pending) return deny(`blocked — ${pending.id} is ${pending.meta.status}: the human has not approved the plan. Show the plan and wait; only .ia-core/ may be written until then.`);
-  return deny(`blocked — no issue in progress on this branch, so ${path} may not be edited. Start one with the ia-core-issue skill (after a human decision on a stopped issue, record it and set status: in-progress). For a change the human wants outside the pipeline, they run \`node .ia-core/bin/ia-core.mjs bypass "<reason>"\` in their own terminal.`);
+  if (active) return null;
+  if (pending) return `blocked — ${pending.id} is ${pending.meta.status}: the human has not approved the plan. Show the plan and wait; only .ia-core/ may be written until then.`;
+  return `blocked — no issue in progress on this branch, so ${path} may not be edited. Start one with the ia-core-issue skill (after a human decision on a stopped issue, record it and set status: in-progress). For a change the human wants outside the pipeline, they run \`node .ia-core/bin/ia-core.mjs bypass "<reason>"\` in their own terminal.`;
 }
 
 /** Context of the last main-session model call: what every next turn re-reads. Reads only the transcript's tail. */
@@ -1105,6 +1410,7 @@ function lastContext(file: string): number | null {
     for (let index = lines.length - 1; index >= (length === size ? 0 : 1); index -= 1) { // a cut first line is skipped
       let entry: unknown;
       try { entry = JSON.parse(lines[index]); } catch { continue; }
+      if (isRecord(entry) && entry.type === 'PLANNER_RESPONSE') { const tokens = agTokens(entry); if (tokens) return tokens.input + tokens.cacheRead; continue; }
       if (!isRecord(entry) || entry.type !== 'assistant' || entry.isSidechain === true || !isRecord(entry.message)) continue;
       const tokens = callTokens(entry.message);
       if (tokens) return tokens.input + tokens.cacheRead + tokens.cacheWrite;
@@ -1251,6 +1557,10 @@ function bypassCommand(root: string, options: Options): number {
 
 /** SessionStart: prints only what the session must know. Silence costs no tokens. */
 function sessionStart(root: string): void {
+  const lines = sessionLines(root);
+  if (lines.length) console.log(lines.join('\n'));
+}
+function sessionLines(root: string): string[] {
   const lines: string[] = [];
   const bypass = activeBypass(root);
   if (bypass) lines.push(`IA-Core: bypass active until ${bypass.until} (${bypass.reason}) — edits outside an issue are allowed and commits carry an IA-Core-Bypass trailer.`);
@@ -1258,24 +1568,31 @@ function sessionStart(root: string): void {
   if (active) lines.push(`IA-Core: issue ${active.id} is in progress (phase ${active.meta.phase ?? '?'}) on this branch. Resume it from .ia-core/issues/${active.id}.md before starting anything else.`);
   else if (pending) lines.push(`IA-Core: issue ${pending.id} is ${pending.meta.status} — the human has not approved its plan yet.`);
   if (projectConfig(root).enforcement.mode !== 'off' && gitHookInstalled(root) === false) lines.push('IA-Core: the git commit hook is not installed in this clone. Tell the human to run: node .ia-core/bin/ia-core.mjs hooks');
-  if (lines.length) console.log(lines.join('\n'));
+  return lines;
+}
+/** Main transcripts are scanned only while an issue is open or was closed today. */
+function issueOpenOrToday(root: string): boolean {
+  const now = new Date();
+  const today = [now.toISOString().slice(0, 10), new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)];
+  return issueRecords(root).some((record) => !FINISHED.includes(record.meta.status) || today.includes(record.meta.updated));
 }
 
-/** Entry point for every Claude Code hook. Fails open: a broken hook must never block a session; CI `verify` is the backstop. */
+/**
+ * Entry point for every Claude Code and Antigravity hook (Antigravity's payload is camelCase: `hookEventName`).
+ * Fails open: a broken hook must never block a session; CI `verify` is the backstop.
+ */
 function hookCommand(root: string): number {
   let payload: unknown;
   try { payload = JSON.parse(readFileSync(0, 'utf8')); } catch { return 0; }
   if (!isRecord(payload)) return 0;
+  if (typeof payload.hookEventName === 'string' && payload.hook_event_name === undefined) { antigravityHook(root, payload); return 0; }
   try {
     switch (payload.hook_event_name) {
       case 'PreToolUse': return preToolUse(root, payload);
       case 'SubagentStop': recordSubagent(root, payload); return 0;
       case 'Stop': {
         try { liveWait(root); } catch { /* the animation is optional */ }
-        // Scan the main transcript only while an issue is open or was closed today.
-        const now = new Date();
-        const today = [now.toISOString().slice(0, 10), new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)];
-        if (issueRecords(root).some((record) => !FINISHED.includes(record.meta.status) || today.includes(record.meta.updated))) recordSession(root, payload);
+        if (issueOpenOrToday(root)) recordSession(root, payload);
         return 0;
       }
       case 'SessionStart': sessionStart(root); return 0;

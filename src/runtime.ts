@@ -353,6 +353,31 @@ export function mergeClaudeSettings(root: string, write: boolean): 'current' | '
   if (write) writeJson(path, next);
   return 'updated';
 }
+/**
+ * Antigravity workspace hooks (`.agents/hooks.json`, official hooks page): a map of hook names to events. The command runs
+ * through cmd.exe or sh, from a directory the docs do not state (observed: `.agents/`), so it walks up to the runtime and
+ * answers `{}` (no decision: allow) when there is none — a branch that predates it, or a fresh checkout before `update`.
+ */
+const AG_HOOK_COMMAND = "node -e \"const p=require('path'),fs=require('fs');let d=process.cwd(),f='';for(;;){const c=p.join(d,'.ia-core','bin','ia-core.mjs');if(fs.existsSync(c)){f=c;break}const u=p.dirname(d);if(u===d)break;d=u}if(!f){process.stdout.write('{}');process.exit(0)}process.argv=[process.argv[0],f,'hook'];import(require('url').pathToFileURL(f).href)\"";
+/** Current tool names and the retired ones older custom agents still use (matchers compare names verbatim). */
+const AG_HOOK_TOOLS = 'read_file|write_file|edit_file|run_command|invoke_subagent|view_file|write_to_file|replace_file_content|multi_replace_file_content|grep_search|find_by_name';
+const AG_HOOK_NAME = 'ia-core';
+function antigravityHooks(): Record<string, unknown> {
+  const handler = (timeout: number): Record<string, unknown> => ({ type: 'command', command: AG_HOOK_COMMAND, timeout });
+  return { SessionStart: [handler(10)], PreToolUse: [{ matcher: AG_HOOK_TOOLS, hooks: [handler(10)] }], Stop: [handler(30)] };
+}
+/** Adds the IA-Core entry to .agents/hooks.json and keeps every other hook in the file. Same answers as mergeClaudeSettings. */
+export function mergeAntigravityHooks(root: string, write: boolean): 'current' | 'updated' | 'invalid' {
+  const path = join(root, '.agents', 'hooks.json');
+  let hooks: Record<string, unknown> = {};
+  if (existsSync(path)) {
+    try { const parsed = readJson<unknown>(path); if (!isRecord(parsed)) return 'invalid'; hooks = parsed; } catch { return 'invalid'; }
+  }
+  const next = { ...hooks, [AG_HOOK_NAME]: antigravityHooks() };
+  if (JSON.stringify(next) === JSON.stringify(hooks)) return 'current';
+  if (write) writeJson(path, next);
+  return 'updated';
+}
 /** Per-clone and per-tool setup that is not a managed file: Claude Code hooks, the git commit hook, the local-state ignore file. */
 const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json', 'runs/.live.json', 'runs/*/events.jsonl', 'runs/*/.warned.json'];
 /** Returns true when the Claude Code hooks were (re)installed — a running session only loads them at start. */
@@ -371,6 +396,12 @@ function installGovernance(root: string, adapters: Adapter[]): boolean {
     hooksInstalled = state === 'updated';
     if (state === 'updated') console.log('Claude Code hooks installed in .claude/settings.json (enforcement guard, usage recording, session resume, live view).');
     if (state === 'invalid') console.error('WARNING: .claude/settings.json is not a valid JSON object; IA-Core hooks were not installed. Fix the file and run "update".');
+  }
+  if (adapters.includes('antigravity')) {
+    const state = mergeAntigravityHooks(root, true);
+    hooksInstalled = hooksInstalled || state === 'updated';
+    if (state === 'updated') console.log('Antigravity hooks installed in .agents/hooks.json (enforcement guard, usage recording, session resume, live view).');
+    if (state === 'invalid') console.error('WARNING: .agents/hooks.json is not a valid JSON object; IA-Core hooks were not installed. Fix the file and run "update".');
   }
   const hook = installGitHook(root);
   if (hook.status === 'installed') console.log(`Git commit-msg hook installed: ${slash(hook.file ?? '')}`);
@@ -646,6 +677,11 @@ function inspect(root: string, found: Installed): Inspection {
     const settings = mergeClaudeSettings(root, false);
     if (settings === 'updated') outdated.push('.claude/settings.json (IA-Core hooks missing)');
     if (settings === 'invalid') outdated.push('.claude/settings.json (not a valid JSON object: IA-Core hooks cannot be installed)');
+  }
+  if (found.adapters.includes('antigravity')) {
+    const hooks = mergeAntigravityHooks(root, false);
+    if (hooks === 'updated') outdated.push('.agents/hooks.json (IA-Core hooks missing)');
+    if (hooks === 'invalid') outdated.push('.agents/hooks.json (not a valid JSON object: IA-Core hooks cannot be installed)');
   }
   const enforcing = projectConfig(root).enforcement.mode !== 'off';
   const gitHook = enforcing ? installGitHook(root, true).status : 'current';

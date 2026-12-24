@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.9.0 — 2026-12-24
+
+O Antigravity passa a ser medido e guardado como o Claude Code. Base: o levantamento de um dev que usa o plugin do Antigravity no VS Code, conferido com a página oficial de hooks.
+
+### Added
+- **Uso do Antigravity pelos logs de conversa.** O Antigravity grava um log por conversa, e cada subagente é uma conversa: `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl` (também `antigravity-cli` e `antigravity-ide`), com uma linha por chamada ao modelo (modelo, tokens de entrada, de cache e de saída). O IA-Core lê esse log (o compacto `transcript.jsonl` quando é o único).
+  - Subagente: as chamadas vão para o run file da última tarefa que ele recebeu, então o reuso via `send_message` (`-c1`) fica separado. O nome do agente vem do `TypeName` que o pai passou; sem o log do pai, vem do run file.
+  - Conversa principal: a mesma regra de reivindicação da 0.8.0 (entregar um run file com `invoke_subagent` ou editar o record), com `/ia-core-issue` abrindo a cobrança e a primeira mensagem depois do handoff fechando.
+  - As linhas vão para o mesmo `usage.jsonl`, a seção `## Custo`, o orçamento e os limites por etapa. Os modelos Gemini não têm preço embutido: ponha-os em `pricing` para ter USD.
+- **Hooks do Antigravity em `.agents/hooks.json`**, instalados pelo `init`/`update` com o adaptador `antigravity` (uma entrada `ia-core`; os outros hooks do arquivo ficam).
+  - `PreToolUse`: a mesma trava do modo `block` (edição sem issue aprovada, `git push`, descartar trabalho, arquivos do IA-Core), respondida como `{"decision":"deny"}` com exit 0, porque o Antigravity ignora um hook que falha. Aceita os nomes atuais (`write_file`, `edit_file`, `read_file`, `run_command`) e os antigos (`write_to_file`, `replace_file_content`, `view_file`).
+  - `Stop`: grava o uso da conversa que terminou (cada subagente tem o seu) e o fim da etapa no Ao vivo.
+  - `SessionStart`: a mesma linha de retomada, como `injectSteps`.
+  - O Ao vivo recebe início, ferramentas e fim dos subagentes do Antigravity.
+  - O comando sobe da pasta em que o Antigravity o roda até achar `.ia-core/bin/ia-core.mjs`; sem ele, responde `{}`.
+  - `.agents/hooks.json` entra nos arquivos protegidos do modo `block`.
+- **Handoff dentro do sandbox.** O `usage --issue <ID> --write` lê os logs do Antigravity que conseguir; dentro do sandbox do `run_command`, onde a pasta `brain/` pode estar fechada, valem as linhas que os hooks já gravaram. Nada é contado duas vezes (as chaves são as mesmas).
+- `usage --rescan` também acha conversas do Antigravity.
+- **Studio com o Antigravity.** O Ao vivo anima as issues do Antigravity com os eventos dos hooks novos e mostra os modelos e tiers da ferramenta que rodou a issue (pelos modelos medidos; sem medição, pela ferramenta do projeto), não os do Claude Code. Os textos do Studio deixam de dizer que só o Claude Code mede tokens.
+
+### Changed
+- A seção `## Contexto (Antigravity)` (pico de contexto lido dos `.db`) só aparece quando não há log de conversa, em builds antigos do Antigravity.
+
 ## 0.8.0 — 2026-12-24
 
 O orquestrador carrega menos contexto, e só o trabalho do pipeline é cobrado da issue. Base: o feedback de um projeto com 22 issues, em que a sessão principal (o orquestrador) somava ~82% do custo, com ~305k tokens de contexto relidos a cada volta, e em que uma sessão que só leu arquivos de uma issue fechada foi cobrada nela.

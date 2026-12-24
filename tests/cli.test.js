@@ -112,6 +112,21 @@ test('init --adapters antigravity installs Antigravity custom agents, sharing AG
   assert.deepEqual(readJson(project, '.ia-core', 'managed-files.json').adapters, ['antigravity']);
   assert.match(run(['check', project, '--no-update']), /up to date/);
 
+  // Antigravity workspace hooks: one named entry, other hooks kept; the command finds the runtime from .agents/ through the shell.
+  const hooks = readJson(project, '.agents', 'hooks.json');
+  assert.deepEqual(Object.keys(hooks['ia-core']), ['SessionStart', 'PreToolUse', 'Stop']);
+  assert.match(hooks['ia-core'].PreToolUse[0].matcher, /^read_file\|write_file\|edit_file\|run_command\|invoke_subagent\|/);
+  writeFileSync(join(project, '.agents', 'hooks.json'), JSON.stringify({ 'my-linter': { PostToolUse: [] }, 'ia-core': {} }));
+  assert.match(run(['check', project, '--no-update'], 3), /\.agents\/hooks\.json \(IA-Core hooks missing\)/);
+  run(['update', project]);
+  assert.deepEqual(Object.keys(readJson(project, '.agents', 'hooks.json')), ['my-linter', 'ia-core']);
+  const command = readJson(project, '.agents', 'hooks.json')['ia-core'].PreToolUse[0].hooks[0].command;
+  const shell = (cwd, payload) => spawnSync(command, { shell: true, cwd, encoding: 'utf8', input: JSON.stringify(payload) });
+  const answer = shell(join(project, '.agents'), { hookEventName: 'PreToolUse', conversationId: 'a', rootConversationId: 'a', toolCall: { name: 'read_file', args: { Path: 'x' } } });
+  assert.equal(answer.status, 0, answer.stderr);
+  assert.deepEqual(JSON.parse(answer.stdout), { decision: 'allow' });
+  assert.deepEqual(JSON.parse(shell(tmpdir(), { hookEventName: 'Stop' }).stdout), {}, 'no runtime above the directory: no decision');
+
   // Adding Codex later reuses AGENTS.md and the skill, and only adds its own agents.
   run(['update', project, '--adapters', 'codex']);
   const managed = readJson(project, '.ia-core', 'managed-files.json');

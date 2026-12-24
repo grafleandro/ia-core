@@ -329,7 +329,7 @@ button.badge{cursor:pointer}button.badge:hover{border-color:var(--accent);color:
     <dt><i class="ringw"></i></dt><dd><b>esperando você</b>: mão levantada e estação âmbar. Responda no chat do Claude Code.</dd>
   </dl>
   <p>Toque numa estação para a câmera ficar nela; “Seguir” volta a acompanhar quem está trabalhando.</p>
-  <p>No replay, as pausas longas são encurtadas. Sem hooks (Codex, Antigravity) a animação usa só os run files e o Histórico, então é mais simples.</p>
+  <p>No replay, as pausas longas são encurtadas. Sem hooks (Codex, ou um projeto antes do <code>ia-core update</code> que os instala) a animação usa só os run files e o Histórico, então é mais simples.</p>
 </div>
 <script>
 (()=>{
@@ -663,6 +663,8 @@ function derive(snap,G){
     else if(e.ev==='tool'){
       /* by agentId; an agentId not seen yet takes the oldest open run of the same agent that nobody claimed */
       const aid=String(e.agentId||'');let s=claims.get(aid);
+      /* Antigravity names the run file on every tool event */
+      if((!s||s.t1!==null)&&e.run&&open.get(e.run)){s=open.get(e.run);if(aid&&!s.aid){s.aid=aid;claims.set(aid,s);}}
       if(!s||s.t1!==null){const live=[...open.values()];
         s=live.find(x=>!x.aid&&x.agent===e.agent)||live.filter(x=>x.agent===e.agent).pop()||(live.length===1?live[0]:null);
         if(s&&!s.aid&&aid){s.aid=aid;claims.set(aid,s);}}
@@ -956,7 +958,7 @@ function header(){
   const mk=$('marks');mk.textContent='';if(M.D>0){M.steps.forEach(s=>{const i=h('i',s.t1===null?'':rcOf(G,s.result,s.tracks));i.style.left=(M.toDisp(s.t0)/M.D*100)+'%';mk.append(i);});
     M.waits.forEach(w=>{if(w.node<0)return;const i=h('i','w');i.style.left=(M.toDisp(w.t0)/M.D*100)+'%';mk.append(i);});}
   const note=$('note');let msg='';
-  if(M.coarse)msg='Esta issue não tem eventos gravados (sem hooks, como no Codex e no Antigravity). A animação usa os run files e o Histórico, por isso é aproximada.';
+  if(M.coarse)msg='Esta issue não tem eventos gravados (sem hooks, como no Codex, ou rodada antes do ia-core update que instala os hooks). A animação usa os run files e o Histórico, por isso é aproximada.';
   else if(!M.steps.length&&M.openIssue)msg='Ainda sem eventos. Assim que /ia-core-issue chamar o primeiro agente, ele aparece aqui.';
   else if(M.steps.some(s=>s.node<0))msg='Alguns run files não batem com nenhuma etapa do fluxo selecionado; eles aparecem só na linha do tempo.';
   note.hidden=!msg;note.textContent=msg;
@@ -1013,7 +1015,7 @@ function apply(snap){
   if(!snap||!snap.flow)return;
   clock0=Date.parse(snap.now)||Date.now();clockAt=performance.now();
   const g=buildGraph(snap),old=M,mk=JSON.stringify(snap.models&&snap.models.claude||null);
-  models=snap.models&&snap.models.claude||null;
+  models=snap.models&&snap.models[snap.tool||'claude']||null;
   if(!G||g.sig+mk!==G.sig){g.sig+=mk;G=g;buildFloor();camKey='';camSnap=true;pin=-1;}
   M=derive(snap,G);
   if(firstSnap){
@@ -1064,7 +1066,7 @@ async function loadIssues(first){
     if(issue){const same=issues.find(i=>keyOf(i)===keyOf(issue));if(same)issue=Object.assign(issue,same);}
     fillPick();
     if(!issue){
-      if(!issues.length){conn('ok','conectado');const c=h('code','','/ia-core-issue');empty('Nenhuma issue ainda',['Rode ',c,' no Claude Code deste projeto: a issue aparece aqui e cada agente ganha a sua estação.']);return;}
+      if(!issues.length){conn('ok','conectado');const c=h('code','','/ia-core-issue');empty('Nenhuma issue ainda',['Rode ',c,' no Claude Code ou no Antigravity deste projeto: a issue aparece aqui e cada agente ganha a sua estação.']);return;}
       const id=hash.get('id'),wt=hash.get('wt');
       choose((id&&issues.find(i=>i.id===id&&(!wt||i.checkout===wt)))||issues.find(i=>i.open&&i.recorded)||issues.find(i=>i.open)||issues.find(i=>i.recorded)||issues[0],false);
     }

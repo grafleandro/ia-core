@@ -325,6 +325,113 @@ test('PreToolUse warns the orchestrator once when its context or the issue budge
   assert.equal(hook(project, { ...agent, session_id: 's11' }), '', '0 turns the context warning off');
 }));
 
+// Antigravity: one log per conversation (subagents included) under <home>/.gemini/antigravity/brain/<id>/, as in a real session.
+const MAIN = 'f3b4be19-6da6-448e-8706-62f20451b0c8';
+const TESTER = '010a96d1-f8e2-4f19-be4b-81d44d0f413a';
+const IMPL = 'e46c487c-f548-4790-a309-da54340325de';
+let step = 0;
+const ag = (source, type, fields) => JSON.stringify({ step_index: step++, source, type, status: 'DONE', created_at: '2026-12-17T18:52:39Z', ...fields });
+const agUser = (text) => ag('USER_EXPLICIT', 'USER_INPUT', { content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-17T15:36:07-03:00.\n</ADDITIONAL_METADATA>` });
+const agCall = (model, [input, cacheRead, output], tool_calls, content) => ag('MODEL', 'PLANNER_RESPONSE', { model, input_tokens: input, cache_read_tokens: cacheRead, output_tokens: output, ...(content ? { content } : {}), ...(tool_calls ? { tool_calls } : {}) });
+const agTask = (sender, text) => ag('SYSTEM', 'SYSTEM_MESSAGE', { content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-17T18:56:43Z sender=${sender} priority=MESSAGE_PRIORITY_HIGH content=${text}\n</SYSTEM_MESSAGE>` });
+function agLog(home, conversation, lines, name = 'transcript_full.jsonl') {
+  const dir = join(home, '.gemini', 'antigravity', 'brain', conversation);
+  mkdirSync(join(dir, '.system_generated', 'logs'), { recursive: true });
+  writeFileSync(join(dir, '.system_generated', 'logs', name), `${lines.join('\n')}\n`);
+  return dir;
+}
+const agEnv = (home) => ({ ...humanEnv(), HOME: home, USERPROFILE: home });
+const agHook = (project, home, payload) => JSON.parse(core(project, ['hook'], { input: JSON.stringify({ workspacePaths: [project], cwd: project, ...payload }), env: agEnv(home) }));
+
+test('Antigravity: conversation logs measure every call per run file, and the orchestrator by its claims', () => workspace((project, tmp) => {
+  install(project);
+  record(project, '38');
+  const home = join(tmp, 'home');
+  step = 0;
+  agLog(home, MAIN, [
+    agUser('Usando o /ia-core-issue vamos resolver a 38'),
+    agCall('gemini-4-argon-medium', [1000, 0, 100], [{ name: 'read_file', args: { Path: '.agents/skills/ia-core-issue/SKILL.md' } }]),
+    ag('MODEL', 'GENERIC', { content: 'skill text' }),
+    agCall('gemini-4-argon-medium', [500, 1000, 50], [
+      { name: 'invoke_subagent', args: { Prompt: 'Mode: write\nIssue ID: 38\nRun file path to write: .ia-core/runs/38/02-tester-write.md', Role: 'IA-Core Tester (Write)', TypeName: 'ia-tester' } },
+      { name: 'invoke_subagent', args: { Subagents: [{ Prompt: 'Group: A\nRun file path to write: .ia-core/runs/38/04-implementer-A.md', Role: 'Implementer A', TypeName: 'ia-implementer' }] } },
+    ]),
+    agCall('gemini-4-argon-medium', [200, 1500, 20], [{ name: 'run_command', args: { CommandLine: 'node .ia-core/bin/ia-core.mjs usage --issue 38 --write' } }]),
+    agUser('obrigado, agora outra coisa'),
+    agCall('gemini-4-argon-medium', [300, 1700, 30], [{ name: 'read_file', args: { Path: '.ia-core/issues/38.md' } }]),
+  ]);
+  step = 0;
+  agLog(home, TESTER, [
+    agTask(MAIN, 'Mode: write\nIssue ID: 38\nRun file path to write: .ia-core/runs/38/02-tester-write.md'),
+    agCall('gemini-4-hydrogen-medium', [6549, 0, 347]),
+    agCall('gemini-4-hydrogen-medium', [9716, 6550, 1235], null, '# 38 · ia-tester\nResult: ok'),
+    agTask(`${TESTER}/task-5`, 'Command finished: wrote .ia-core/runs/38/09-other.md'),
+    agTask(MAIN, 'Mode: run\nRun file path to write: .ia-core/runs/38/07-tester-run.md'),
+    agCall('gemini-4-hydrogen-medium', [100, 200, 10], null, 'Result: fail'),
+  ]);
+  step = 0;
+  // A log with only the compact file: arguments are JSON text there.
+  agLog(home, IMPL, [
+    agTask(MAIN, 'Group: A\nRun file path to write: .ia-core/runs/38/04-implementer-A.md'),
+    agCall('gemini-4-hydrogen-medium', [50, 0, 5], [{ name: 'edit_file', args: { Path: '"src/a.js"', Target: '"x"' } }]),
+  ], 'transcript.jsonl');
+
+  // Stop of the tester subagent: its usage and its stop event are recorded from its own log.
+  assert.deepEqual(agHook(project, home, { hookEventName: 'Stop', conversationId: TESTER, rootConversationId: MAIN, artifactDirectoryPath: join(home, '.gemini', 'antigravity', 'brain', TESTER), transcriptPath: join(home, '.gemini', 'antigravity', 'brain', TESTER, '.system_generated', 'logs', 'transcript.jsonl') }), {});
+  const events = read(project, '.ia-core', 'runs', '38', 'events.jsonl').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((e) => [e.ev, e.run, e.agent, e.agentId, e.result]), [['stop', '07-tester-run', 'ia-tester', TESTER, 'fail']]);
+  agHook(project, home, { hookEventName: 'Stop', conversationId: TESTER, rootConversationId: MAIN, artifactDirectoryPath: join(home, '.gemini', 'antigravity', 'brain', TESTER) });
+  assert.equal(read(project, '.ia-core', 'runs', '38', 'events.jsonl').trim().split('\n').length, 1, 'one stop per run file');
+
+  // At handoff `usage` reads every log touched since the issue started; what the hook recorded is not counted twice.
+  const usage = JSON.parse(core(project, ['usage', '--issue', '38', '--json'], { env: agEnv(home) }));
+  const rows = Object.fromEntries(usage.rows.map((row) => [row.run, [row.agent, row.model, row.input + row.output + row.cacheRead, row.calls]]));
+  assert.deepEqual(rows, {
+    '00-orchestrator': ['orchestrator', 'gemini-4-argon-medium', 1100 + 1550 + 1720, 3],
+    '02-tester-write': ['ia-tester', 'gemini-4-hydrogen-medium', 6549 + 347 + 9716 + 6550 + 1235, 2],
+    '04-implementer-A': ['ia-implementer', 'gemini-4-hydrogen-medium', 55, 1],
+    '07-tester-run': ['ia-tester', 'gemini-4-hydrogen-medium', 310, 1],
+  });
+  assert.equal(usage.tokens, 4370 + 24397 + 55 + 310);
+  assert.equal(usage.cacheWrite, 0);
+  assert.equal(usage.antigravity, null, 'the logs replace the SQLite context ledger');
+  core(project, ['usage', '--issue', '38', '--json'], { env: agEnv(home) });
+  assert.equal(JSON.parse(core(project, ['usage', '--issue', '38', '--json'], { env: agEnv(home) })).tokens, usage.tokens, 'reading again changes nothing');
+  assert.match(core(project, ['usage', '--rescan'], { env: agEnv(home) }), /0 issue\(s\) corrected\.$/m, 'rescan finds the Antigravity conversation');
+}));
+
+test('Antigravity hooks: the same guard, live view and session note, answered as JSON with exit 0', () => workspace((project, tmp) => {
+  install(project, { enforcement: { mode: 'block' } });
+  record(project, '38', { status: 'awaiting-plan-approval', phase: 'plan' });
+  const home = join(tmp, 'home');
+  step = 0;
+  const tester = agLog(home, TESTER, [agTask(MAIN, 'Run file path to write: .ia-core/runs/38/02-tester-write.md')]);
+  const main = { conversationId: MAIN, rootConversationId: MAIN };
+  const pre = (name, args, who = main) => agHook(project, home, { hookEventName: 'PreToolUse', ...who, toolCall: { id: 't1', name, args }, stepIdx: 3 });
+
+  assert.deepEqual(pre('write_file', { Path: 'src/a.js', Content: 'x' }), { decision: 'deny', reason: 'IA-Core: blocked — 38 is awaiting-plan-approval: the human has not approved the plan. Show the plan and wait; only .ia-core/ may be written until then.' });
+  assert.deepEqual(pre('edit_file', { Path: '.ia-core/issues/38.md' }), { decision: 'allow' });
+  assert.match(pre('edit_file', { Path: '.agents/hooks.json' }).reason, /belongs to the IA-Core enforcement setup/);
+  assert.match(pre('run_command', { CommandLine: 'git status && git push' }).reason, /git push is the human's step/);
+  assert.deepEqual(pre('replace_file_content', { TargetFile: 'src/a.js' }).decision, 'deny', 'retired tool names are guarded too');
+
+  record(project, '38', { status: 'in-progress' });
+  assert.deepEqual(pre('write_file', { Path: 'src/a.js' }), { decision: 'allow' });
+  assert.deepEqual(pre('invoke_subagent', { Subagents: [{ Prompt: 'Run file path to write: .ia-core/runs/38/02-tester-write.md', TypeName: 'ia-tester', Role: 'Tester' }] }), { decision: 'allow' });
+  assert.deepEqual(pre('read_file', { Path: join(project, 'src', 'a.js') }, { conversationId: TESTER, rootConversationId: MAIN, artifactDirectoryPath: tester }), { decision: 'allow' });
+  const events = read(project, '.ia-core', 'runs', '38', 'events.jsonl').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(events.map((e) => [e.ev, e.run, e.agent, e.agentId ?? '', e.tool ?? '', e.arg ?? '']), [
+    ['start', '02-tester-write', 'ia-tester', '', '', ''],
+    ['tool', '02-tester-write', 'ia-tester', TESTER, 'Read', 'src/a.js'],
+  ]);
+
+  const start = agHook(project, home, { hookEventName: 'SessionStart', ...main });
+  assert.match(start.injectSteps[0].systemMessage.systemMessage, /^IA-Core: issue 38 is in progress/);
+  record(project, '38', { status: 'done' });
+  assert.deepEqual(agHook(project, home, { hookEventName: 'SessionStart', ...main }), {}, 'nothing to say: an empty answer');
+  assert.deepEqual(JSON.parse(core(project, ['hook'], { input: '{"hookEventName":"PreToolUse","toolCall":"broken"}', env: agEnv(home) })), { decision: 'allow' });
+}));
+
 test('SessionStart says nothing unless the session needs to know something', () => workspace((project) => {
   install(project);
   const start = { hook_event_name: 'SessionStart', source: 'startup' };

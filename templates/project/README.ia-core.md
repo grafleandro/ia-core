@@ -27,7 +27,7 @@ Edit `ia-core.json`:
 `init` and `update` install three things besides the pipeline files:
 
 - `.ia-core/bin/ia-core.mjs` — the project runtime, versioned with the repository. Hooks, git and CI run it; nobody needs the IA-Core checkout for that.
-- Claude Code hooks in `.claude/settings.json`: a guard on edits and shell commands (`block` mode), usage recording when an agent or a turn finishes, and a one-line reminder at session start when an issue is in progress. They make no model call.
+- Claude Code hooks in `.claude/settings.json`, and Antigravity hooks in `.agents/hooks.json`: a guard on edits and shell commands (`block` mode), usage recording when an agent or a turn finishes, and a one-line reminder at session start when an issue is in progress. They make no model call.
 - A git `commit-msg` hook in this clone (`.git/hooks/`). It adds an `IA-Core-Issue: <ID>` trailer when the commit is on `issue/<ID>`, stages the issue record, or already names the issue. Each clone installs it once: `node .ia-core/bin/ia-core.mjs hooks`.
 
 A change the team decides to make outside the pipeline needs a **bypass**, opened by a person in their own terminal: `node .ia-core/bin/ia-core.mjs bypass "<motivo>" [--hours N]` (default 2 hours, `--off` closes it). Commits made meanwhile carry an `IA-Core-Bypass` trailer, so the exception stays visible in history.
@@ -42,7 +42,7 @@ node .ia-core/bin/ia-core.mjs verify --range A..B      CI: every commit with pro
 node .ia-core/bin/ia-core.mjs verify --issue ID        the record's bookkeeping is complete
 ```
 
-In CI, `verify` needs the full history (`fetch-depth: 0`) and fails only in `block` mode or with `--strict`. Usage is recorded for Claude Code; issues run with other tools show as "not measured". The hooks stop accidents and drift, not a person determined to go around them — `verify` in CI is the check that does not depend on anyone's machine.
+In CI, `verify` needs the full history (`fetch-depth: 0`) and fails only in `block` mode or with `--strict`. Usage is recorded for Claude Code and Antigravity (add Gemini models to `pricing` for USD); issues run with Codex show as "not measured". The hooks stop accidents and drift, not a person determined to go around them — `verify` in CI is the check that does not depend on anyone's machine.
 
 ## Installing and updating
 

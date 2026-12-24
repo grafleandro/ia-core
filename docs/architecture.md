@@ -81,7 +81,7 @@ One file, `src/project.mts`, holds everything a project needs at run time. It is
 | Team view | `summary` and `metrics` accept several project directories and add a rollup; `--json` for dashboards | — |
 | Resume | `SessionStart` hook prints one line when an issue is in progress or awaits approval on this branch, when a bypass is open, or when the clone lacks the git hook; otherwise nothing | — |
 
-Hooks fail open: a hook that cannot read its input or its files lets the action through. They cover the Edit/Write tools and whole shell commands, not files written through the shell. `verify` in CI is the control that does not depend on a developer's machine. Usage is recorded for Claude Code; the Codex and Antigravity adapters have no hooks yet, so their issues report "not measured" and nothing guards their edits before the commit.
+Hooks fail open: a hook that cannot read its input or its files lets the action through. They cover the Edit/Write tools and whole shell commands, not files written through the shell. `verify` in CI is the control that does not depend on a developer's machine. Usage is recorded for Claude Code and Antigravity (`.agents/hooks.json`: the same guard and live events answered as JSON with exit 0, since Antigravity ignores a failing hook; Stop reads the conversation's own log, and every subagent is a conversation with its own Stop). The Codex adapter has no hooks yet, so its issues report "not measured" and nothing guards its edits before the commit.
 
 ## Distribution and updates
 
@@ -117,4 +117,4 @@ Adapters change where files go and their frontmatter, never the gate, the loop l
 
 ## Out of scope in 0.3.0
 
-Model calls, tracker integration, PR creation, usage recording and hooks for Codex and Antigravity, per-developer identity or ranking (metrics are per project on purpose), a USD budget, checking changed files against the Plano. The rest of Phase 2 — epic composition and PR creation — builds on the record format; see the roadmap.
+Model calls, tracker integration, PR creation, usage recording and hooks for Codex, per-developer identity or ranking (metrics are per project on purpose), a USD budget, checking changed files against the Plano. The rest of Phase 2 — epic composition and PR creation — builds on the record format; see the roadmap.

@@ -459,6 +459,14 @@ test('live: the snapshot joins the flow, the portraits and what the hooks record
     assert.deepEqual(Object.values(snap.agents).filter((agent) => agent.name === 'ia-tester').map((agent) => agent.portrait).sort(), ['testador', 'verificador'], 'the tester writes tests in one step and runs them in another');
     assert.deepEqual(snap.runs.map((run) => run.file), ['01-architect']);
     assert.deepEqual(snap.usage, [{ run: '01-architect', model: 'claude-opus', tokens: 100 }]);
+    assert.equal(snap.tool, 'claude', 'the measured models say which tool ran the issue');
+    writeFileSync(join(runs, 'usage.jsonl'), JSON.stringify({ v: 1, at: 'x', key: 'c:01-architect:g', run: '01-architect', agent: 'ia-architect', model: 'gemini-4-argon-medium', session: 'c', input: 10, output: 20, cacheWrite: 0, cacheRead: 70, calls: 2, unknown: 0 }) + '\n');
+    assert.equal(studio.liveSnapshot(root, root, 'WI-001').tool, 'antigravity', 'an issue run in Antigravity shows its tiers and models');
+    const agRoot = join(tmp, 'ag');
+    initializeWorkspace(agRoot, 'antigravity');
+    issue(agRoot, 'WI-002', {});
+    assert.equal(studio.liveSnapshot(agRoot, agRoot, 'WI-002').tool, 'antigravity', 'nothing measured yet: the project\'s own tool');
+    writeFileSync(join(runs, 'usage.jsonl'), JSON.stringify({ v: 1, at: 'x', key: 's:a1:opus', run: '01-architect', agent: 'ia-architect', model: 'claude-opus', session: 's', input: 10, output: 20, cacheWrite: 0, cacheRead: 70, calls: 2, unknown: 0 }) + '\n');
     assert.deepEqual(snap.history, [{ date: '2026-12-23', agent: 'ia-architect', model: 'opus', result: 'ok', run: '01-architect' }, { date: '2026-12-23', agent: 'humano', model: '', result: 'plano v1 aprovado', run: '' }]);
     assert.ok(snap.flow.nodes.every((node) => !('instructions' in node)), 'the orchestrator instructions stay out of the page');
     assert.throws(() => studio.liveSnapshot(root, join(tmp, 'elsewhere'), 'WI-001'), /checkout desconhecido/, 'only this project and its worktrees are read');

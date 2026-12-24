@@ -550,6 +550,8 @@ export function liveSnapshot(root: string, checkoutPath: string, id: string): un
   const byName = new Map(agents.map((agent) => [agent.name, agent]));
   const dir = runsDir(checkout.path, id);
   const config = readConfig(checkout.path);
+  const usage = readUsage(checkout.path, id);
+  const tool = issueTool(checkout.path, usage.map((row) => row.model));
   return {
     id, title: record.meta.title ?? id, status: record.meta.status ?? '', phase: record.meta.phase ?? '', remediation: Number(record.meta.remediation ?? 0) || 0,
     checkout: checkout.path, branch: checkout.branch, main: checkout.main, flowName,
@@ -557,15 +559,23 @@ export function liveSnapshot(root: string, checkoutPath: string, id: string): un
     runFiles: Object.fromEntries(runFiles(graph)),
     agents: Object.fromEntries(graph.nodes.filter((node) => node.type === 'agent' && node.agent).map((node) => {
       const agent = byName.get(node.agent as string);
-      return [node.id, { name: node.agent, tier: agent?.tier ?? '', model: agent?.models.claude ?? '', portrait: portraitOf(node.agent as string, agent?.portrait, node.mode) }];
+      return [node.id, { name: node.agent, tier: agent?.tier ?? '', model: agent?.models[tool] ?? '', portrait: portraitOf(node.agent as string, agent?.portrait, node.mode) }];
     })),
+    tool,
     models: isRecordValue(config.models) ? config.models : null,
     events: readEvents(checkout.path, id),
     runs: existsSync(dir) ? readdirSync(dir).filter((file) => /^\d\d-.+\.md$/.test(file)).map((file) => ({ file: file.slice(0, -3), at: new Date(mtime(join(dir, file))).toISOString() })) : [],
-    usage: readUsage(checkout.path, id).map((row) => ({ run: row.run, model: row.model, tokens: totalTokens(row) })),
+    usage: usage.map((row) => ({ run: row.run, model: row.model, tokens: totalTokens(row) })),
     history: historyOf(record.markdown),
     now: new Date().toISOString(),
   };
+}
+/** The tool that ran the issue, for the model names the live view shows: the measured models say it, else the project's tools do. */
+function issueTool(root: string, models: string[]): typeof MODEL_KEYS[number] {
+  if (models.some((model) => /^gemini-/i.test(model))) return 'antigravity';
+  if (models.some((model) => /^claude-|opus|sonnet|haiku|fable/i.test(model))) return 'claude';
+  const adapters = projectAdapters(root);
+  return adapters.includes('claude') ? 'claude' : adapters[0] ?? 'claude';
 }
 const isRecordValue = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 /** Changes when anything the snapshot reads changes: cheap enough to poll. */

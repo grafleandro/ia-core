@@ -396,7 +396,7 @@ function drawInsp(){
       <div class="field"><label class="lbl" for="lCalls">Chamadas/issue</label><input type="number" min="0" id="lCalls" value="${esc(l.maxCalls||0)}" ${dis}></div>
       <div class="field"><label class="lbl" for="lLines">Linhas/resposta</label><input type="number" min="0" id="lLines" value="${esc(l.maxLines||0)}" ${dis}></div>
     </div>
-    <div class="hintline" style="margin-top:-6px">0 = sem limite. Tokens e chamadas são cobrados pelo <code>ia-core usage</code> (só o Claude Code mede tokens). Estourou: segue a saída <b>limite</b>, ou para o issue.</div>
+    <div class="hintline" style="margin-top:-6px">0 = sem limite. Tokens e chamadas são cobrados pelo <code>ia-core usage</code> (Claude Code e Antigravity medem tokens; o Codex ainda não). Estourou: segue a saída <b>limite</b>, ou para o issue.</div>
     ${ag?agentForm(ag,dis):'<div class="note" style="margin-top:16px">Escolha um agente, ou crie um novo.</div>'}`+tail;
   bindCommon();
   if(ag)bindAgent(ag);
