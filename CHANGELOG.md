@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.0 — 2026-12-24
+
+O orquestrador carrega menos contexto, e só o trabalho do pipeline é cobrado da issue. Base: o feedback de um projeto com 22 issues, em que a sessão principal (o orquestrador) somava ~82% do custo, com ~305k tokens de contexto relidos a cada volta, e em que uma sessão que só leu arquivos de uma issue fechada foi cobrada nela.
+
+### Changed
+- **Uma sessão nova a cada parada humana.** Na aprovação do plano (ou em qualquer portão humano de um fluxo aberto), em `needs-human-decision` e no handoff, o orquestrador garante que o record tem tudo e termina com `Para continuar: /clear e depois /ia-core-issue <ID> <resposta>`. A sessão nova lê o record e segue da `phase`; o texto depois do ID é a resposta do humano. Responder na mesma sessão continua funcionando. O `CLAUDE.md` e o `AGENTS.md` deixam de mandar emendar a próxima issue na mesma sessão.
+- **O orquestrador não faz trabalho de especialista** (regras de token da skill): não lê código do produto, não roda testes nem build, não imprime diff nem log (`git diff --name-only` basta), e passa aos agentes caminhos (record, run files, design) e IDs de tarefa, nunca conteúdo. Testes, implementers e reviewer leem o plano e os critérios no record.
+- **Contrato de retorno dos agentes.** O relatório completo fica só no run file; o agente devolve as linhas que o orquestrador registra (uma por tarefa, critério ou achado), o `Result:` e o caminho do run file. O architect continua devolvendo o plano, que o humano aprova. Agentes novos criados no Studio já nascem com esse contrato; agentes personalizados antes desta versão mantêm o texto deles.
+
+### Fixed
+- **Cobrança da sessão principal.** Uma tool call só reivindica uma issue quando é trabalho do pipeline: entregar um run file a um agente (o primeiro run file do prompt) ou editar o próprio record (`issues/<ID>.md` ou `<ID>.design.md`). `Bash`, `Read`, `Grep` e `Glob` que só mencionam a issue não cobram mais nada. A conversa desde o `/ia-core-issue` até a primeira reivindicação conta para a issue; a cobrança termina na primeira mensagem do humano depois do `usage --issue <ID> --write` do handoff, ou quando outra issue é reivindicada.
+- **`ia-core usage --rescan`** recalcula as linhas `00-orchestrator` de todas as issues com a regra nova, a partir dos transcripts que ainda estão na máquina. Uma sessão que não reivindica mais a issue ganha uma linha zerada (a última linha por chave vale); sessões sem transcript ficam como estavam. Para uma issue já fechada, ele lembra de rodar `usage --issue <ID> --write` de novo.
+
+### Added
+- **Aviso de contexto e de orçamento durante a issue.** No `PreToolUse` de cada entrega a um agente (só na sessão principal), o hook lê o último uso do transcript e, uma vez por sessão, avisa o orquestrador quando o contexto passa de `budget.orchestratorContext` (padrão 150k; `0` desliga). Também avisa, uma vez por issue, quando o gasto chega a 80% do orçamento. Só avisa (`additionalContext`), nunca bloqueia; o estado fica em `.ia-core/runs/<ID>/.warned.json`, local.
+- **Nota de gasto do orquestrador:** `ia-core usage --issue` diz quando o próprio orquestrador passou de `budget.orchestratorTokens` (padrão 20M; `0` desliga). É uma nota, não exit 5.
+- **Tabela de preços padrão.** Com `pricing` vazio, o custo em USD sai dos preços de lista da Anthropic embutidos no runtime (de 2026-12-24; cache write a 1,25× e Haiku 5.5 na faixa até 100k). A seção Custo diz quando usou essa tabela; um `pricing` no `ia-core.json` substitui a tabela inteira.
+- O `update` acrescenta as chaves novas de `budget` sem mudar valores que o projeto já escolheu; o `validate` confere as três.
+
 ## 0.7.0 — 2026-12-23
 
 O Studio mostra o pipeline trabalhando e o fluxo sai do projeto.

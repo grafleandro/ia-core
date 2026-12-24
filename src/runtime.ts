@@ -21,7 +21,7 @@ const TEMPLATES = join('templates', 'project');
 /** The project runtime, vendored so hooks, git and CI run it from the repository itself — no Core checkout, no absolute path. */
 const VENDORED_RUNTIME = { source: join('dist', 'project.mjs'), target: join('.ia-core', 'bin', 'ia-core.mjs') };
 /** What a project gets in ia-core.json for the settings added in 0.3. */
-const DEFAULT_GOVERNANCE = { enforcement: { mode: 'warn', exempt: [] as string[] }, budget: { tokensPerIssue: 0 }, pricing: {}, components: { obsidian: true } };
+const DEFAULT_GOVERNANCE = { enforcement: { mode: 'warn', exempt: [] as string[] }, budget: { tokensPerIssue: 0, orchestratorContext: 150_000, orchestratorTokens: 20_000_000 }, pricing: {}, components: { obsidian: true } };
 /**
  * Optional components, on by default. Obsidian: `.ia-core` is an Obsidian vault — a home note and a Bases view of the issue
  * records (their frontmatter is already the properties). Managed, so `update` keeps them current; off removes them.
@@ -354,7 +354,7 @@ export function mergeClaudeSettings(root: string, write: boolean): 'current' | '
   return 'updated';
 }
 /** Per-clone and per-tool setup that is not a managed file: Claude Code hooks, the git commit hook, the local-state ignore file. */
-const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json', 'runs/.live.json', 'runs/*/events.jsonl'];
+const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json', 'runs/.live.json', 'runs/*/events.jsonl', 'runs/*/.warned.json'];
 /** Returns true when the Claude Code hooks were (re)installed — a running session only loads them at start. */
 function installGovernance(root: string, adapters: Adapter[]): boolean {
   // Local state: a bypass belongs to one person, and update logs and backups differ on every machine.
@@ -522,6 +522,9 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
     if (!isRecord(project.api)) project.api = { openapi: 'openapi.yaml' };
     if (!isRecord(project.git)) project.git = { commitPerTask: false };
     for (const [key, value] of Object.entries(DEFAULT_GOVERNANCE)) if (!isRecord(project[key])) project[key] = value;
+    // Settings added later inside an existing block: add the key, never change a value the project chose.
+    const budget = project.budget as Record<string, unknown>;
+    for (const [key, value] of Object.entries(DEFAULT_GOVERNANCE.budget)) if (budget[key] === undefined) budget[key] = value;
     writeJson(projectManifest, project);
   }
   const hooksInstalled = installGovernance(root, adapters);
@@ -742,7 +745,11 @@ export function validateManifest(targetArg = '.'): number {
         else if (typeof value !== 'boolean') errors.push(`components.${name} must be true or false`);
       }
     }
-    if (data.budget !== undefined && (!isRecord(data.budget) || (data.budget.tokensPerIssue !== undefined && !(typeof data.budget.tokensPerIssue === 'number' && data.budget.tokensPerIssue >= 0)))) errors.push('budget.tokensPerIssue must be a number of tokens (0 = no budget)');
+    if (data.budget !== undefined && !isRecord(data.budget)) errors.push('budget must be an object');
+    else if (isRecord(data.budget)) for (const [key, meaning] of [['tokensPerIssue', 'no budget'], ['orchestratorContext', 'no context warning'], ['orchestratorTokens', 'no orchestrator note']]) {
+      const value = data.budget[key];
+      if (value !== undefined && !(typeof value === 'number' && value >= 0)) errors.push(`budget.${key} must be a number of tokens (0 = ${meaning})`);
+    }
     if (data.pricing !== undefined) {
       if (!isRecord(data.pricing)) errors.push('pricing must be an object keyed by a model name fragment');
       else for (const [model, price] of Object.entries(data.pricing)) {

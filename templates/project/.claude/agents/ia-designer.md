@@ -14,4 +14,4 @@ Write `.ia-core/issues/<ID>.design.md` (≤ 60 lines) with:
 - Accessibility: labels, focus order, keyboard, contrast, announcements.
 - Copy, in the product's language.
 
-No code and no images. Also write the run file the orchestrator names (`.ia-core/runs/<ID>/03-designer*.md`): `# <ID> · ia-designer · <date>`, `Entradas: <what you received>`, the components reused vs created, and open questions. Return the design file path plus a 3-line summary.
+No code and no images. Also write the run file the orchestrator names (`.ia-core/runs/<ID>/03-designer*.md`): `# <ID> · ia-designer · <date>`, `Entradas: <what you received>`, the components reused vs created, and open questions. Return only the design file path, a 3-line summary, then `Result: ok` and the run file path.

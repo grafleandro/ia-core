@@ -423,9 +423,9 @@ function drawInsp(){
 }
 function newPrompt(name){return `You are the ${name} agent of this project's IA-Core flow. Describe here how it thinks and what it checks (its profile), what it receives and what it returns.
 
-The only file you may write is the run file the orchestrator names (.ia-core/runs/<ID>/NN-${name.replace(/^ia-/,"")}*.md): save your full report there first, headed \`# <ID> · ${name} · <date>\` and \`Entradas: <what you received>\`, then return the same report.
+The only file you may write is the run file the orchestrator names (.ia-core/runs/<ID>/NN-${name.replace(/^ia-/,"")}*.md): save your full report there first, headed \`# <ID> · ${name} · <date>\` and \`Entradas: <what you received>\`.
 
-Be short: findings with file:line, no restating the task. When the orchestrator lists possible results, end with one line \`Result: <result>\`.`;}
+Return only what the orchestrator must record or act on — at most 10 lines, findings with file:line, no restating the task — then the run file path. The rest stays in the run file: the orchestrator re-reads your answer on every later turn. When the orchestrator lists possible results, end with one line \`Result: <result>\`.`;}
 function counter(len){const L=state.promptLimits;const cls=len>L.max?"bad":(len<L.idealMin||len>L.idealMax)?"warn":"ok";return `<div class="counter ${cls}" id="pCount">${len} caracteres · ideal ${L.idealMin}–${L.idealMax} · máx. ${L.max}</div>`;}
 const PORTRAIT_LABEL={analista:"Analista",arquiteto:"Arquiteto",avaliador:"Avaliador",testador:"Testador",designer:"Designer",dev:"Dev",seguranca:"Segurança",revisor:"Revisor",verificador:"Verificador",orquestrador:"Orquestrador",generico:"Genérico"};
 function agentForm(ag,dis){

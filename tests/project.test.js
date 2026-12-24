@@ -51,7 +51,7 @@ function call(id, model, usage, blocks = [{ type: 'text', text: 'ok' }], extra =
   return blocks.map((block) => JSON.stringify({ type: 'assistant', isSidechain: false, ...extra, message: { id, model, role: 'assistant', content: [block], usage: usage && { input_tokens: usage[0], output_tokens: usage[1], cache_creation_input_tokens: usage[2], cache_read_input_tokens: usage[3] } } })).join('\n');
 }
 const user = (text) => JSON.stringify({ type: 'user', isSidechain: false, message: { role: 'user', content: text } });
-const toolUse = (input) => ({ type: 'tool_use', id: 'toolu_1', name: 'Write', input });
+const toolUse = (input, name = 'Write') => ({ type: 'tool_use', id: 'toolu_1', name, input });
 
 test('usage: hooks record tokens per issue and per pipeline step from Claude Code transcripts', () => workspace((project, tmp) => {
   install(project, { budget: { tokensPerIssue: 5000 }, pricing: { haiku: { input: 1, output: 5, cacheWrite: 1.25, cacheRead: 0.1 } } });
@@ -75,7 +75,7 @@ test('usage: hooks record tokens per issue and per pipeline step from Claude Cod
     call('m_1', 'claude-sonnet-5', [2, 20, 300, 400], [{ type: 'text', text: 'creating' }, toolUse({ file_path: `${project}/.ia-core/issues/WI-001.md` })]),
     call('m_2', 'claude-sonnet-5', [3, 30, 0, 500]),
     call('m_side', 'claude-haiku-5', [999, 999, 999, 999], [{ type: 'text', text: 'x' }], { isSidechain: true }),
-    call('m_3', 'claude-sonnet-5', [4, 40, 0, 600], [toolUse({ prompt: 'Review. Run file: .ia-core\\runs\\WI-002\\06-reviewer.md' })]),
+    call('m_3', 'claude-sonnet-5', [4, 40, 0, 600], [toolUse({ prompt: 'Review. Run file: .ia-core\\runs\\WI-002\\06-reviewer.md' }, 'Agent')]),
   ].join('\n'));
 
   const payload = { hook_event_name: 'SubagentStop', session_id: 's1', transcript_path: main, agent_id: 'a1', agent_type: 'ia-implementer', agent_transcript_path: agent };
@@ -89,7 +89,7 @@ test('usage: hooks record tokens per issue and per pipeline step from Claude Cod
   assert.equal(implementer.unknown, 1, 'a call without usage is unknown, never zero');
   assert.equal(implementer.agent, 'ia-implementer');
   const orchestrator = ledger.find((row) => row.run === '00-orchestrator');
-  assert.deepEqual([orchestrator.input, orchestrator.output, orchestrator.cacheWrite, orchestrator.cacheRead], [5, 50, 300, 900], 'main-session calls from the first reference to the issue until another issue is referenced; sidechain lines are skipped');
+  assert.deepEqual([orchestrator.input, orchestrator.output, orchestrator.cacheWrite, orchestrator.cacheRead], [6, 60, 300, 1000], 'main-session calls from /ia-core-issue (waiting for the first claim) until another issue is claimed; sidechain lines are skipped');
   const other = read(project, '.ia-core', 'runs', 'WI-002', 'usage.jsonl').trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual([other.length, other[0].input, other[0].cacheRead], [1, 4, 600], 'a Windows-style path attributes to its issue too');
 
@@ -98,14 +98,14 @@ test('usage: hooks record tokens per issue and per pipeline step from Claude Cod
   hook(project, { hook_event_name: 'Stop', session_id: 's1', transcript_path: main });
 
   const line = core(project, ['usage', '--issue', 'WI-001', '--write']);
-  assert.match(line, /IA-Core usage WI-001: 4\.1k tokens · in 21 · out 201 · cache-w 500 · cache-r 3\.4k · budget 82% of 5\.0k — above 80% · 1 call\(s\) unmeasured/);
+  assert.match(line, /IA-Core usage WI-001: 4\.2k tokens · in 22 · out 211 · cache-w 500 · cache-r 3\.5k · budget 85% of 5\.0k — above 80% · 1 call\(s\) unmeasured/);
   const written = read(project, '.ia-core', 'issues', 'WI-001.md');
-  assert.match(written, /^tokens: 4123$/m);
+  assert.match(written, /^tokens: 4234$/m);
   assert.doesNotMatch(written, /^cost:/m, 'no price for sonnet → cost is unknown, not partial');
   assert.ok(written.indexOf('## Custo') > 0 && written.indexOf('## Custo') < written.indexOf('## Limitações e handoff'), 'Custo is inserted before the handoff section');
   assert.match(written, /\| 04-implementer-A \| claude-haiku-5 \| 15 \| 150 \| 200 \| 2\.5k \| 2\.9k \| \$0\.0013 \|/);
-  assert.match(written, /\| 00-orchestrator \| claude-sonnet-5 \| 6 \| 51 \| 300 \| 901 \| 1\.3k \| — \|/);
-  assert.match(written, /Orçamento: 4\.1k de 5\.0k \(82%\)/);
+  assert.match(written, /\| 00-orchestrator \| claude-sonnet-5 \| 7 \| 61 \| 300 \| 1\.0k \| 1\.4k \| — \|/);
+  assert.match(written, /Orçamento: 4\.2k de 5\.0k \(85%\)/);
   assert.equal(read(project, '.ia-core', 'runs', 'WI-001', 'usage.jsonl').trim().split('\n').length, 2, '--write compacts the ledger to one row per key');
   core(project, ['usage', '--issue', 'WI-001', '--write']);
   assert.equal(read(project, '.ia-core', 'issues', 'WI-001.md').match(/## Custo/g).length, 1, 'writing again replaces the section');
@@ -117,13 +117,13 @@ test('usage: hooks record tokens per issue and per pipeline step from Claude Cod
   record(project, 'WI-003', { status: 'draft', phase: 'architecture' });
   assert.match(core(project, ['usage', '--issue', 'WI-003']), /não medido/);
   const table = core(project, ['usage']);
-  assert.match(table, /^WI-001\s+4\.1k\s+21\s+201\s+500\s+3\.4k\s+—\s+103%$/m);
+  assert.match(table, /^WI-001\s+4\.2k\s+22\s+211\s+500\s+3\.5k\s+—\s+106%$/m);
   assert.match(table, /^WI-003\s+—\s+—\s+—\s+—\s+—\s+—\s+—$/m);
   assert.equal(JSON.parse(core(project, ['usage', '--json'])).issues.find((issue) => issue.id === 'WI-002').tokens, 644);
 
   const summary = core(project, ['summary']);
   assert.match(summary, /^ID\s+STATUS\s+PHASE\s+TASKS\s+REM\s+STEPS\s+LAST\s+TOKENS\s+UPDATED\s+TITLE$/m);
-  assert.match(summary, /^WI-001\s+in-progress\s+implementation\s+1\/1\s+0\s+2\s+02 humano\s+4\.1k\s+2026-11-10\s+Issue WI-001$/m);
+  assert.match(summary, /^WI-001\s+in-progress\s+implementation\s+1\/1\s+0\s+2\s+02 humano\s+4\.2k\s+2026-11-10\s+Issue WI-001$/m);
 }));
 
 test('summary and metrics roll several projects up for the tech lead', () => workspace((project, tmp) => {
@@ -247,6 +247,82 @@ test('PreToolUse guard: block mode needs an approved issue before product files 
   assert.match(hook(project, { hook_event_name: 'SessionStart', source: 'startup' }), /bypass active until/);
   assert.match(core(project, ['bypass', '--off']), /bypass closed/);
   hook(project, edit(source), 2);
+}));
+
+test('usage: only pipeline work claims an issue for the main session; --rescan corrects old ledgers', () => workspace((project, tmp) => {
+  install(project, { budget: { orchestratorTokens: 10 } });
+  record(project, 'WI-001');
+  record(project, 'WI-013', { status: 'done', phase: 'handoff' });
+  const sessions = join(tmp, 'claude', 'projects', 'demo');
+  mkdirSync(sessions, { recursive: true });
+  const env = { ...humanEnv(), CLAUDE_CONFIG_DIR: join(tmp, 'claude') };
+  const opus = 'claude-opus-5-5';
+  const ledger = (id) => existsSync(join(project, '.ia-core', 'runs', id, 'usage.jsonl')) ? read(project, '.ia-core', 'runs', id, 'usage.jsonl').trim().split('\n').map((line) => JSON.parse(line)) : [];
+
+  // An analysis session reads a closed issue's files: reading, searching and shell commands never claim it.
+  const analysis = join(sessions, 's2.jsonl');
+  writeFileSync(analysis, [
+    user('quanto custou a issue 13?'),
+    call('a_0', opus, [1, 1, 0, 1000], [toolUse({ command: 'head -3 .ia-core/runs/WI-013/usage.jsonl' }, 'Bash')]),
+    call('a_1', opus, [1, 1, 0, 1000], [toolUse({ file_path: '.ia-core/issues/WI-013.md' }, 'Read')]),
+    call('a_2', opus, [1, 1, 0, 1000], [toolUse({ pattern: 'tokens', path: '.ia-core/runs/WI-013' }, 'Grep')]),
+  ].join('\n'));
+  hook(project, { hook_event_name: 'Stop', session_id: 's2', transcript_path: analysis });
+  assert.deepEqual(ledger('WI-013'), [], 'a session that only reads an issue is not billed to it');
+
+  // A pipeline session: from /ia-core-issue to its handoff, then the human moves on.
+  const main = join(sessions, 's3.jsonl');
+  writeFileSync(main, [
+    user('<command-name>/ia-core-issue</command-name>\n<command-args>WI-001</command-args>'),
+    call('b_0', opus, [1, 1, 0, 100], [{ type: 'text', text: 'preflight' }]),
+    call('b_1', opus, [1, 1, 0, 100], [toolUse({ file_path: '.ia-core/issues/WI-001.md', old_string: 'a', new_string: 'b' }, 'Edit')]),
+    call('b_2', opus, [1, 1, 0, 100], [toolUse({ command: 'cat .ia-core/runs/WI-013/06-reviewer.md' }, 'Bash')]),
+    call('b_3', opus, [1, 1, 0, 100], [toolUse({ prompt: 'Run file: .ia-core/runs/WI-001/05-security.md (see also .ia-core/runs/WI-013/05-security.md)' }, 'Agent')]),
+    call('b_4', opus, [1, 1, 0, 100], [toolUse({ command: 'node .ia-core/bin/ia-core.mjs usage --issue WI-001 --write' }, 'Bash')]),
+    call('b_5', opus, [1, 1, 0, 100], [{ type: 'text', text: 'Pronto para revisão.' }]),
+    user('valeu! e o que mais tem no backlog?'),
+    call('b_6', opus, [1, 1, 0, 100], [{ type: 'text', text: 'olhando' }]),
+    call('b_7', opus, [1, 1, 0, 100], [toolUse({ file_path: '.ia-core/issues/WI-001.md' }, 'Read')]),
+  ].join('\n'));
+  hook(project, { hook_event_name: 'Stop', session_id: 's3', transcript_path: main });
+  const orchestrator = ledger('WI-001').filter((row) => row.run === '00-orchestrator');
+  assert.deepEqual(orchestrator.map((row) => row.calls), [6], 'preflight waits for the first claim; another issue mentioned (or second in an Agent prompt) does not take over; the handoff ends the claim at the next human prompt');
+  assert.deepEqual(ledger('WI-013'), []);
+
+  // Built-in list prices when ia-core.json has none; the orchestrator's own spend gets a note, not an over-budget exit.
+  const line = core(project, ['usage', '--issue', 'WI-001', '--write']);
+  assert.match(line, /\$0\.00\d+/);
+  assert.match(line, /IA-Core note · the orchestrator itself used 612 tokens \(reference 10\)/);
+  assert.match(read(project, '.ia-core', 'issues', 'WI-001.md'), /USD pela tabela de preços de lista do IA-Core \(\d{4}-\d\d-\d\d\)/);
+
+  // A ledger written by the old rule (a mention billed the analysis session to WI-013) is corrected from the transcript.
+  mkdirSync(join(project, '.ia-core', 'runs', 'WI-013'), { recursive: true });
+  writeFileSync(join(project, '.ia-core', 'runs', 'WI-013', 'usage.jsonl'), `${JSON.stringify({ v: 1, at: '2026-12-23T22:15:00Z', key: `s2:main:${opus}`, run: '00-orchestrator', agent: 'orchestrator', model: opus, session: 's2', input: 3, output: 3, cacheWrite: 0, cacheRead: 3000, calls: 3, unknown: 0 })}\n${JSON.stringify({ v: 1, at: '2026-12-23T22:15:00Z', key: 'gone:main:x', run: '00-orchestrator', agent: 'orchestrator', model: 'x', session: 'gone', input: 1, output: 0, cacheWrite: 0, cacheRead: 0, calls: 1, unknown: 0 })}\n`);
+  const rescan = core(project, ['usage', '--rescan'], { env });
+  assert.match(rescan, /IA-Core rescan WI-013: 3\.0k → 1 tokens — refresh the record: ia-core usage --issue WI-013 --write/);
+  assert.match(rescan, /1 issue\(s\) corrected · 1 session\(s\) without a transcript on this machine/);
+  assert.equal(JSON.parse(core(project, ['usage', '--issue', 'WI-013', '--json'])).tokens, 1);
+  assert.match(core(project, ['usage', '--rescan'], { env }), /0 issue\(s\) corrected/, 'rescanning again changes nothing');
+}));
+
+test('PreToolUse warns the orchestrator once when its context or the issue budget runs high', () => workspace((project, tmp) => {
+  install(project, { budget: { tokensPerIssue: 1000 } });
+  record(project, 'WI-001');
+  mkdirSync(join(project, '.ia-core', 'runs', 'WI-001'), { recursive: true });
+  writeFileSync(join(project, '.ia-core', 'runs', 'WI-001', 'usage.jsonl'), `${JSON.stringify({ v: 1, at: '2026-12-24T10:00:00Z', key: 's:a1:m', run: '04-implementer-A', agent: 'ia-implementer', model: 'm', session: 's', input: 0, output: 0, cacheWrite: 0, cacheRead: 900, calls: 1, unknown: 0 })}\n`);
+  const main = join(tmp, 's9.jsonl');
+  writeFileSync(main, [user('/ia-core-issue WI-001'), call('c_0', 'claude-opus-5-5', [10, 5, 2000, 158000])].join('\n'));
+  const agent = { hook_event_name: 'PreToolUse', session_id: 's9', transcript_path: main, tool_name: 'Agent', tool_input: { subagent_type: 'ia-reviewer', prompt: 'Run file: .ia-core/runs/WI-001/06-reviewer.md' } };
+  const output = JSON.parse(hook(project, agent));
+  assert.equal(output.hookSpecificOutput.permissionDecision, 'allow');
+  assert.match(output.hookSpecificOutput.additionalContext, /your context is 160\.0k tokens \(warning at 150\.0k\)/);
+  assert.match(output.hookSpecificOutput.additionalContext, /\/clear and resume with \/ia-core-issue WI-001/);
+  assert.match(output.hookSpecificOutput.additionalContext, /WI-001 has used 90% of its token budget/);
+  assert.equal(hook(project, agent), '', 'each warning is given once');
+  assert.equal(hook(project, { ...agent, session_id: 's10', agent_id: 'a1', agent_type: 'ia-reviewer' }), '', 'a subagent is never warned');
+  assert.match(hook(project, { ...agent, session_id: 's10' }), /your context is 160\.0k/, 'a new session is warned again about its own context');
+  install(project, { budget: { orchestratorContext: 0 } });
+  assert.equal(hook(project, { ...agent, session_id: 's11' }), '', '0 turns the context warning off');
 }));
 
 test('SessionStart says nothing unless the session needs to know something', () => workspace((project) => {

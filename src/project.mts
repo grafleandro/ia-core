@@ -5,13 +5,13 @@
  * `.ia-core/bin/ia-core.mjs`, so Claude Code hooks, git hooks and CI run it without the Core checkout.
  * It never calls a model: it reads records, transcripts and git, and answers with text and exit codes.
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.7.0';
+export const VERSION = '0.8.0';
 export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
 
 // ---------------------------------------------------------------- helpers
@@ -48,12 +48,28 @@ const listLines = (section: string): string[] => section.match(/^\s*-\s+\S.*$/gm
 
 export type Mode = 'off' | 'warn' | 'block';
 export type Price = { input: number; output: number; cacheWrite: number; cacheRead: number };
-export type ProjectConfig = { enforcement: { mode: Mode; exempt: string[] }; budget: { tokensPerIssue: number }; pricing: Record<string, Price> };
+export type ProjectConfig = { enforcement: { mode: Mode; exempt: string[] }; budget: { tokensPerIssue: number; orchestratorContext: number; orchestratorTokens: number }; pricing: Record<string, Price>; defaultPricing: boolean };
 export const MODES: readonly Mode[] = ['off', 'warn', 'block'];
+/** Context size (tokens) of the main session above which the orchestrator is warned; 0 turns the warning off. */
+export const DEFAULT_ORCHESTRATOR_CONTEXT = 150_000;
+/** Tokens the orchestrator may spend on one issue before `usage` reports it (a note, not an over-budget exit); 0 turns it off. */
+export const DEFAULT_ORCHESTRATOR_TOKENS = 20_000_000;
+/**
+ * Anthropic list prices, USD per million tokens, used when ia-core.json has no `pricing` (a `pricing` table replaces this one).
+ * Cache writes at the 5-minute rate; Haiku 5.5 at its price for prompts up to 100k tokens. Source: platform.claude.com pricing.
+ */
+export const PRICING_AS_OF = '2026-12-24';
+const list = (input: number, cacheRead: number, output: number): Price => ({ input, output, cacheWrite: input * 1.25, cacheRead });
+export const DEFAULT_PRICING: Record<string, Price> = {
+  'fable-5-2': list(8, 0.2, 40), 'mythos-5-2': list(8, 0.2, 40), 'fable-5-1': list(10, 0.25, 50), 'mythos-5-1': list(10, 0.25, 50), 'fable-5': list(10, 1, 50), 'mythos-5': list(10, 1, 50),
+  'opus-5-6': list(4, 0.2, 20), 'opus-5-5': list(4, 0.2, 20), 'opus-5': list(5, 0.5, 25), 'opus-4-8': list(5, 0.5, 25), 'opus-4-7': list(5, 0.5, 25), 'opus-4-6': list(5, 0.5, 25), 'opus-4-5': list(5, 0.5, 25), 'opus-4-1': list(15, 1.5, 75), 'opus-4': list(15, 1.5, 75),
+  'sonnet-5-6': list(2, 0.1, 10), 'sonnet-5-5': list(2, 0.1, 10), 'sonnet-5': list(2, 0.2, 10), 'sonnet-4-6': list(3, 0.3, 15), 'sonnet-4-5': list(3, 0.3, 15), 'sonnet-4': list(3, 0.3, 15),
+  'haiku-5-5': list(0.1, 0.01, 0.5), 'haiku-4-5': list(1, 0.1, 5),
+};
 
 /** ia-core.json settings this runtime reads; anything missing or malformed falls back to the default. */
 export function projectConfig(root: string): ProjectConfig {
-  const config: ProjectConfig = { enforcement: { mode: 'warn', exempt: [] }, budget: { tokensPerIssue: 0 }, pricing: {} };
+  const config: ProjectConfig = { enforcement: { mode: 'warn', exempt: [] }, budget: { tokensPerIssue: 0, orchestratorContext: DEFAULT_ORCHESTRATOR_CONTEXT, orchestratorTokens: DEFAULT_ORCHESTRATOR_TOKENS }, pricing: {}, defaultPricing: false };
   try {
     const data = readJson<Record<string, unknown>>(join(root, 'ia-core.json'));
     if (isRecord(data.enforcement)) {
@@ -61,11 +77,14 @@ export function projectConfig(root: string): ProjectConfig {
       if (Array.isArray(data.enforcement.exempt)) config.enforcement.exempt = data.enforcement.exempt.filter((value): value is string => typeof value === 'string' && value.length > 0).map(slash);
     }
     if (isRecord(data.budget) && typeof data.budget.tokensPerIssue === 'number' && data.budget.tokensPerIssue > 0) config.budget.tokensPerIssue = data.budget.tokensPerIssue;
+    if (isRecord(data.budget) && typeof data.budget.orchestratorContext === 'number' && data.budget.orchestratorContext >= 0) config.budget.orchestratorContext = data.budget.orchestratorContext;
+    if (isRecord(data.budget) && typeof data.budget.orchestratorTokens === 'number' && data.budget.orchestratorTokens >= 0) config.budget.orchestratorTokens = data.budget.orchestratorTokens;
     if (isRecord(data.pricing)) {
       const number = (value: unknown): number => typeof value === 'number' && value >= 0 ? value : 0;
       for (const [model, price] of Object.entries(data.pricing)) if (isRecord(price)) config.pricing[model.toLowerCase()] = { input: number(price.input), output: number(price.output), cacheWrite: number(price.cacheWrite), cacheRead: number(price.cacheRead) };
     }
   } catch { /* missing or unreadable ia-core.json: defaults */ }
+  if (!Object.keys(config.pricing).length) { config.pricing = { ...DEFAULT_PRICING }; config.defaultPricing = true; }
   return config;
 }
 
@@ -128,8 +147,32 @@ export const totalTokens = (tokens: Tokens): number => tokens.input + tokens.out
 function add(target: Tokens, source: Tokens): void { target.input += source.input; target.output += source.output; target.cacheWrite += source.cacheWrite; target.cacheRead += source.cacheRead; }
 
 const RUN_REF = /\.ia-core[\\/]+runs[\\/]+([A-Za-z0-9][\w.-]*)[\\/]+(\d\d-[\w.-]+?)\.md/;
-const ISSUE_REF = /\.ia-core[\\/]+(?:issues[\\/]+([A-Za-z0-9][\w.-]*?)(?:\.design)?\.md|runs[\\/]+([A-Za-z0-9][\w.-]*)[\\/])/g;
+const RECORD_PATH = /(?:^|[\\/])\.ia-core[\\/]+issues[\\/]+([A-Za-z0-9][\w.-]*?)(?:\.design)?\.md$/;
+const HANDOFF_WRITE = /\busage\b[^\n]*--issue[\s=]+([A-Za-z0-9][\w.-]*)[^\n]*--write|\busage\b[^\n]*--write[^\n]*--issue[\s=]+([A-Za-z0-9][\w.-]*)/;
 type Call = { tokens: Tokens | null; model: string; issue: string | null };
+
+/**
+ * The issue a main-session tool call claims, if any. Only pipeline work claims: handing a run file to an agent
+ * (the first run path in the prompt, the same rule as for subagents) or editing the issue's own record.
+ * Reading, searching or shell commands that merely mention an issue never claim it.
+ */
+function claimOf(block: Record<string, unknown>): string | null {
+  const input = isRecord(block.input) ? block.input : {};
+  if (block.name === 'Agent' || block.name === 'Task') return String(input.prompt ?? '').match(RUN_REF)?.[1] ?? null;
+  if (EDIT_TOOLS.includes(String(block.name))) return String(input.file_path ?? input.notebook_path ?? '').match(RECORD_PATH)?.[1] ?? null;
+  return null;
+}
+/** A pipeline run starts here: the human typed /ia-core-issue, or the model loaded the skill. Its calls wait for the first claim. */
+function startsPipeline(entry: Record<string, unknown>, message: Record<string, unknown>): boolean {
+  if (entry.type === 'user') return /ia-core-issue/.test(typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''));
+  return Array.isArray(message.content) && message.content.some((block) => isRecord(block) && block.type === 'tool_use' && block.name === 'Skill' && isRecord(block.input) && /ia-core-issue/.test(String(block.input.skill ?? block.input.command ?? '')));
+}
+/** A prompt the human typed (not a tool result handed back to the model). */
+function humanPrompt(entry: Record<string, unknown>, message: Record<string, unknown>): boolean {
+  if (entry.type !== 'user' || entry.isMeta === true) return false;
+  if (typeof message.content === 'string') return true;
+  return Array.isArray(message.content) && message.content.some((block) => isRecord(block) && block.type === 'text');
+}
 
 function callTokens(message: Record<string, unknown>): Tokens | null {
   const usage = message.usage;
@@ -151,7 +194,11 @@ export function readTranscript(path: string, isIssue?: (id: string) => boolean):
   const followIssue = Boolean(isIssue);
   const calls = new Map<string, Call>();
   let runRef: { id: string; file: string } | null = null;
+  // Main session: `issue` is the last claimed issue; it ends at another claim, or at the first human prompt after
+  // that issue's handoff (`usage --issue <ID> --write`). `pending` holds the calls of a pipeline run not claimed yet.
   let issue: string | null = null;
+  let pending: Call[] | null = null;
+  let closing = false;
   let anonymous = 0;
   for (const line of readFileSync(path, 'utf8').split('\n')) {
     if (!line.trim()) continue;
@@ -160,23 +207,41 @@ export function readTranscript(path: string, isIssue?: (id: string) => boolean):
     if (!isRecord(entry)) continue;
     if (!runRef) { const match = line.match(RUN_REF); if (match) runRef = { id: match[1], file: match[2] }; }
     const message = entry.message;
-    if (entry.type !== 'assistant' || !isRecord(message)) continue;
+    if (!isRecord(message)) continue;
     if (followIssue && entry.isSidechain === true) continue;
+    if (entry.type === 'user') {
+      if (followIssue && humanPrompt(entry, message)) {
+        if (closing) { issue = null; closing = false; }
+        if (startsPipeline(entry, message)) { issue = null; closing = false; pending = []; }
+      }
+      continue;
+    }
+    if (entry.type !== 'assistant') continue;
     const model = typeof message.model === 'string' ? message.model : '';
     if (model === '<synthetic>') continue;
     if (followIssue && Array.isArray(message.content)) {
+      if (startsPipeline(entry, message) && !pending) { issue = null; closing = false; pending = []; }
       for (const block of message.content) {
         if (!isRecord(block) || block.type !== 'tool_use') continue;
-        const last = [...JSON.stringify(block.input ?? '').matchAll(ISSUE_REF)].map((match) => match[1] ?? match[2]).filter((id) => isIssue?.(id)).at(-1);
-        if (last) issue = last;
+        const claim = claimOf(block);
+        if (claim && isIssue?.(claim)) {
+          if (pending) for (const call of pending) call.issue = claim;
+          pending = null; issue = claim; closing = false;
+        } else if ((block.name === 'Bash' || block.name === 'PowerShell') && issue && isRecord(block.input)) {
+          const handoff = String(block.input.command ?? '').match(HANDOFF_WRITE);
+          if (handoff && (handoff[1] ?? handoff[2]) === issue) closing = true;
+        }
       }
     }
     const id = typeof message.id === 'string' && message.id ? message.id : `anonymous-${anonymous++}`;
     const tokens = callTokens(message);
     const known = calls.get(id);
-    if (!known) calls.set(id, { tokens, model, issue });
-    else {
-      known.issue = issue;
+    if (!known) {
+      const call: Call = { tokens, model, issue };
+      calls.set(id, call);
+      if (!issue && pending) pending.push(call);
+    } else {
+      if (issue) known.issue = issue;
       if (tokens) known.tokens = known.tokens ? { input: Math.max(known.tokens.input, tokens.input), output: Math.max(known.tokens.output, tokens.output), cacheWrite: Math.max(known.tokens.cacheWrite, tokens.cacheWrite), cacheRead: Math.max(known.tokens.cacheRead, tokens.cacheRead) } : tokens;
     }
   }
@@ -193,7 +258,8 @@ export function readUsage(root: string, id: string): UsageRow[] {
     if (!line.trim()) continue;
     try { const row = JSON.parse(line) as UsageRow; if (isRecord(row) && typeof row.key === 'string' && typeof row.run === 'string') rows.set(row.key, row); } catch { /* skip a torn line */ }
   }
-  return [...rows.values()].sort((a, b) => a.run.localeCompare(b.run) || a.at.localeCompare(b.at));
+  // A row with no calls is a tombstone left by `usage --rescan`: that session no longer claims this issue.
+  return [...rows.values()].filter((row) => row.calls !== 0 || totalTokens(row) > 0).sort((a, b) => a.run.localeCompare(b.run) || a.at.localeCompare(b.at));
 }
 function recordCalls(root: string, id: string, calls: Call[], base: { key: string; run: string; agent: string; session: string }): void {
   if (!issueRecord(root, id)) return;
@@ -224,7 +290,7 @@ function recordSession(root: string, payload: Record<string, unknown>): void {
   const issues = new Map<string, boolean>();
   const isIssue = (id: string): boolean => { if (!issues.has(id)) issues.set(id, Boolean(issueRecord(root, id))); return issues.get(id) === true; };
   for (const call of readTranscript(file, isIssue).calls) if (call.issue) byIssue.set(call.issue, [...(byIssue.get(call.issue) ?? []), call]);
-  for (const [id, calls] of byIssue) recordCalls(root, id, calls, { key: `${session}:main`, run: '00-orchestrator', agent: 'orchestrator', session });
+  for (const [id, calls] of byIssue) recordCalls(root, id, calls, { key: `${session}:main`, run: ORCHESTRATOR_RUN, agent: 'orchestrator', session });
 }
 /** Subagent finished: its transcript names the run file it was given, which names the issue and the pipeline step. */
 function recordSubagent(root: string, payload: Record<string, unknown>): void {
@@ -236,6 +302,50 @@ function recordSubagent(root: string, payload: Record<string, unknown>): void {
     if (ref && issueRecord(root, ref.id)) { try { liveStop(root, payload, ref, readFileSync(file, 'utf8').slice(-20000)); } catch { /* the animation is optional */ } }
   }
   recordSession(root, payload);
+}
+
+/** Claude Code keeps a session's transcript at <config>/projects/<encoded cwd>/<session>.jsonl. */
+function sessionTranscript(session: string): string | null {
+  const base = join(process.env.CLAUDE_CONFIG_DIR ? home(process.env.CLAUDE_CONFIG_DIR) : join(homedir(), '.claude'), 'projects');
+  if (!/^[\w.-]+$/.test(session)) return null;
+  try { for (const directory of readdirSync(base)) { const file = join(base, directory, `${session}.jsonl`); if (existsSync(file)) return file; } } catch { /* no transcripts here */ }
+  return null;
+}
+/**
+ * Recomputes every issue's orchestrator rows with the current attribution rule, from the transcripts still on this
+ * machine. A session that no longer claims an issue gets a tombstone row (last row per key wins); sessions whose
+ * transcript is gone are left as they are.
+ */
+function rescanUsage(root: string, config: ProjectConfig): number {
+  const issues = new Map<string, boolean>();
+  const isIssue = (id: string): boolean => { if (!issues.has(id)) issues.set(id, Boolean(issueRecord(root, id))); return issues.get(id) === true; };
+  const sessions = new Map<string, Call[] | null>();
+  const callsOf = (session: string): Call[] | null => {
+    if (!sessions.has(session)) { const file = sessionTranscript(session); sessions.set(session, file ? readTranscript(file, isIssue).calls : null); }
+    return sessions.get(session) ?? null;
+  };
+  let changed = 0; let missing = 0;
+  for (const record of issueRecords(root)) {
+    const rows = readUsage(root, record.id).filter((row) => row.run === ORCHESTRATOR_RUN);
+    if (!rows.length) continue;
+    const before = issueUsage(root, record.id, config).tokens;
+    for (const session of new Set(rows.map((row) => row.session))) {
+      const calls = callsOf(session);
+      if (!calls) { missing += 1; continue; }
+      const mine = calls.filter((call) => call.issue === record.id);
+      recordCalls(root, record.id, mine, { key: `${session}:main`, run: ORCHESTRATOR_RUN, agent: 'orchestrator', session });
+      for (const row of rows.filter((candidate) => candidate.session === session && !mine.some((call) => call.model === candidate.model))) {
+        appendFileSync(usageFile(root, record.id), `${JSON.stringify({ ...row, at: new Date().toISOString(), ...zero(), calls: 0, unknown: 0 })}\n`, 'utf8');
+      }
+    }
+    const after = issueUsage(root, record.id, config).tokens;
+    if (after === before) continue;
+    changed += 1;
+    const finished = FINISHED.includes(record.meta.status) ? ` — refresh the record: ia-core usage --issue ${record.id} --write` : '';
+    console.log(`IA-Core rescan ${record.id}: ${compact(before)} → ${compact(after)} tokens${finished}`);
+  }
+  console.log(`IA-Core rescan: ${changed} issue(s) corrected${missing ? ` · ${missing} session(s) without a transcript on this machine, left as recorded` : ''}.`);
+  return EXIT.ok;
 }
 
 // ---------------------------------------------------------------- live: what the Studio "Ao vivo" tab animates
@@ -336,6 +446,13 @@ export function issueUsage(root: string, id: string, config: ProjectConfig): Iss
  * A run file belongs to a step when it is the step's stem or the stem plus a suffix (`-A`, `-v2`, `-c1`).
  */
 type StepLimit = { run: string; title: string; maxTokens: number; maxCalls: number };
+const ORCHESTRATOR_RUN = '00-orchestrator';
+/** The orchestrator's own spend on an issue, when above budget.orchestratorTokens: a note for the human, not a stop. */
+function orchestratorNote(rows: UsageRow[], config: ProjectConfig): string | null {
+  const limit = config.budget.orchestratorTokens;
+  const spent = rows.filter((row) => row.run === ORCHESTRATOR_RUN).reduce((sum, row) => sum + totalTokens(row), 0);
+  return limit > 0 && spent > limit ? `the orchestrator itself used ${compact(spent)} tokens (reference ${compact(limit)}): its context grew too long — /clear at each human stop and leave the work to the agents` : null;
+}
 function stepLimits(root: string): StepLimit[] {
   const file = join(root, '.ia-core', 'flow-limits.json');
   if (!existsSync(file)) return [];
@@ -352,7 +469,7 @@ export function limitViolations(root: string, rows: UsageRow[]): string[] {
     const perRun = new Map<string, number>();
     for (const row of rows) if (row.run === limit.run || row.run.startsWith(`${limit.run}-`)) perRun.set(row.run, (perRun.get(row.run) ?? 0) + totalTokens(row));
     if (limit.maxCalls && perRun.size > limit.maxCalls) out.push(`${limit.title}: ${perRun.size} calls, limit ${limit.maxCalls}`);
-    if (limit.maxTokens) for (const [run, tokens] of perRun) if (tokens > limit.maxTokens) out.push(`${limit.title}: ${run} used ${compact(tokens)} tokens, limit ${compact(limit.maxTokens)} per call`);
+    if (limit.maxTokens) for (const [run, tokens] of perRun) if (tokens > limit.maxTokens) out.push(`${limit.title}: ${run} used ${compact(tokens)} tokens, limit ${compact(limit.maxTokens)} ${run === ORCHESTRATOR_RUN ? 'for the issue' : 'per call'}`);
   }
   return out;
 }
@@ -382,7 +499,7 @@ function setSection(markdown: string, heading: string, body: string, before: str
   const anchor = markdown.search(new RegExp(`^## ${before}`, 'm'));
   return anchor >= 0 ? markdown.slice(0, anchor) + block + markdown.slice(anchor) : `${markdown.replace(/\s*$/, '')}${eol}${eol}${block}`;
 }
-function costSection(usage: IssueUsage, budget: number): string {
+function costSection(usage: IssueUsage, budget: number, pricedByDefault = false): string {
   const lines = [
     'Gerado por `ia-core usage --write` no handoff — não editar. Tokens por chamada de modelo, somados por etapa.',
     '',
@@ -393,6 +510,7 @@ function costSection(usage: IssueUsage, budget: number): string {
   lines.push(`| **Total** | | ${compact(usage.total.input)} | ${compact(usage.total.output)} | ${compact(usage.total.cacheWrite)} | ${compact(usage.total.cacheRead)} | **${compact(usage.tokens)}** | ${usd(usage.cost)} |`);
   if (budget) lines.push('', `Orçamento: ${compact(usage.tokens)} de ${compact(budget)} (${percent(usage.tokens, budget)}).`);
   if (usage.unknown) lines.push('', `${usage.unknown} chamada(s) sem uso registrado: o total é um piso.`);
+  if (pricedByDefault) lines.push('', `USD pela tabela de preços de lista do IA-Core (${PRICING_AS_OF}); defina \`pricing\` no ia-core.json para usar os seus.`);
   return lines.join('\n');
 }
 
@@ -577,6 +695,7 @@ function contextSection(rows: ContextRow[]): string {
 
 function usageCommand(root: string, options: Options): number {
   const config = projectConfig(root);
+  if (options.flags.has('rescan')) return rescanUsage(root, config);
   const id = options.values.get('issue');
   if (!id) {
     const records = issueRecords(root);
@@ -609,7 +728,7 @@ function usageCommand(root: string, options: Options): number {
       writeFileSync(usageFile(root, id), usage.rows.map((row) => `${JSON.stringify(row)}\n`).join(''), 'utf8');
       values.tokens = String(usage.tokens);
       if (usage.cost !== null) values.cost = money(usage.cost);
-      markdown = setSection(markdown, 'Custo', costSection(usage, budget), 'Limitações e handoff');
+      markdown = setSection(markdown, 'Custo', costSection(usage, budget, config.defaultPricing && usage.cost !== null), 'Limitações e handoff');
     }
     if (context.length) {
       values.contextTokens = String(contextPeak(context));
@@ -627,6 +746,8 @@ function usageCommand(root: string, options: Options): number {
       console.log(parts.join(' · '));
     }
     for (const line of limits) console.log(`IA-Core limit reached · ${line}`);
+    const note = orchestratorNote(usage.rows, config);
+    if (note) console.log(`IA-Core note · ${note}`);
     if (context.length) console.log(`IA-Core context ${id}: Antigravity ${compact(contextPeak(context))} tokens de contexto (pico) · ${context.length} conversa(s) · ${contextModels(context).join(', ') || 'modelo desconhecido'} · contabilidade de contexto, não custo`);
     else if (!usage.rows.length) console.log(`IA-Core usage ${id}: não medido. Só o Claude Code mede tokens (via hooks). O plugin do Antigravity não grava uso em disco, então não é medido; outras ferramentas ainda não.`);
   }
@@ -944,6 +1065,10 @@ function deny(reason: string): number { process.stderr.write(`IA-Core: ${reason}
 
 function preToolUse(root: string, payload: Record<string, unknown>): number {
   try { livePreTool(root, payload); } catch { /* the animation is optional; the guard below is not */ }
+  try {
+    const warning = orchestratorWarning(root, payload);
+    if (warning) process.stdout.write(`${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow', additionalContext: warning } })}\n`);
+  } catch { /* a warning is optional */ }
   const config = projectConfig(root);
   if (config.enforcement.mode !== 'block') return 0;
   const input = isRecord(payload.tool_input) ? payload.tool_input : {};
@@ -965,6 +1090,63 @@ function preToolUse(root: string, payload: Record<string, unknown>): number {
   if (active) return 0;
   if (pending) return deny(`blocked — ${pending.id} is ${pending.meta.status}: the human has not approved the plan. Show the plan and wait; only .ia-core/ may be written until then.`);
   return deny(`blocked — no issue in progress on this branch, so ${path} may not be edited. Start one with the ia-core-issue skill (after a human decision on a stopped issue, record it and set status: in-progress). For a change the human wants outside the pipeline, they run \`node .ia-core/bin/ia-core.mjs bypass "<reason>"\` in their own terminal.`);
+}
+
+/** Context of the last main-session model call: what every next turn re-reads. Reads only the transcript's tail. */
+function lastContext(file: string): number | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    const length = Math.min(size, 512 * 1024);
+    const buffer = Buffer.alloc(length);
+    readSync(fd, buffer, 0, length, size - length);
+    const lines = buffer.toString('utf8').split('\n');
+    for (let index = lines.length - 1; index >= (length === size ? 0 : 1); index -= 1) { // a cut first line is skipped
+      let entry: unknown;
+      try { entry = JSON.parse(lines[index]); } catch { continue; }
+      if (!isRecord(entry) || entry.type !== 'assistant' || entry.isSidechain === true || !isRecord(entry.message)) continue;
+      const tokens = callTokens(entry.message);
+      if (tokens) return tokens.input + tokens.cacheRead + tokens.cacheWrite;
+    }
+  } catch { /* unreadable transcript */ } finally { if (fd !== null) closeSync(fd); }
+  return null;
+}
+/**
+ * When the orchestrator hands work to an agent: a one-time note if its own context has grown past
+ * budget.orchestratorContext, and one when the issue has spent 80% of its token budget. Warns, never blocks.
+ */
+function orchestratorWarning(root: string, payload: Record<string, unknown>): string | null {
+  if ((payload.tool_name !== 'Agent' && payload.tool_name !== 'Task') || (typeof payload.agent_id === 'string' && payload.agent_id)) return null;
+  const input = isRecord(payload.tool_input) ? payload.tool_input : {};
+  const id = String(input.prompt ?? '').match(RUN_REF)?.[1];
+  const record = id ? issueRecord(root, id) : null;
+  if (!id || !record) return null;
+  const config = projectConfig(root);
+  const session = String(payload.session_id ?? '');
+  const stateFile = join(root, '.ia-core', 'runs', id, '.warned.json');
+  let warned: string[] = [];
+  try { const data = readJson<unknown>(stateFile); if (Array.isArray(data)) warned = data.filter((value): value is string => typeof value === 'string'); } catch { /* none yet */ }
+  const notes: string[] = []; const keys: string[] = [];
+  const limit = config.budget.orchestratorContext;
+  const transcript = home(String(payload.transcript_path ?? ''));
+  const context = limit > 0 && transcript && existsSync(transcript) ? lastContext(transcript) : null;
+  if (context !== null && context >= limit && !warned.includes(`context:${session}`)) {
+    keys.push(`context:${session}`);
+    notes.push(`IA-Core: your context is ${compact(context)} tokens (warning at ${compact(limit)}) and every turn re-reads all of it. From here: delegate everything, pass agents paths instead of contents, do not read product code, diffs or test output yourself, keep the record edits short. At the next human stop, ask the human to /clear and resume with /ia-core-issue ${id}.`);
+  }
+  const budget = issueBudget(record, config);
+  if (budget > 0 && !warned.includes('budget80')) {
+    const spent = issueUsage(root, id, config).tokens;
+    if (spent >= budget * 0.8) {
+      keys.push('budget80');
+      notes.push(`IA-Core: ${id} has used ${percent(spent, budget)} of its token budget (${compact(spent)} of ${compact(budget)}). Keep the remaining steps lean; if they cannot fit, set status: needs-human-decision and say what is left.`);
+    }
+  }
+  if (!keys.length) return null;
+  mkdirSync(dirname(stateFile), { recursive: true });
+  writeFileSync(stateFile, `${JSON.stringify([...warned, ...keys])}\n`, 'utf8');
+  return notes.join('\n');
 }
 
 const GIT_HOOK_MARK = '# ia-core commit-msg hook';
@@ -1105,7 +1287,7 @@ function hookCommand(root: string): number {
 // ---------------------------------------------------------------- command line
 
 type Options = { positional: string[]; flags: Set<string>; values: Map<string, string> };
-const FLAGS = ['write', 'json', 'strict', 'off'];
+const FLAGS = ['write', 'json', 'strict', 'off', 'rescan'];
 function parse(rest: string[]): Options {
   const options: Options = { positional: [], flags: new Set(), values: new Map() };
   for (let index = 0; index < rest.length; index += 1) {
@@ -1121,8 +1303,9 @@ function parse(rest: string[]): Options {
 }
 
 export const PROJECT_HELP = `  summary [dir ...] [--json]      Issue table per project (tasks, remediation, steps, tokens); several dirs add a team rollup
-  usage [dir] [--issue ID] [--write] [--json]
+  usage [dir] [--issue ID] [--write] [--json] | --rescan
                                   Tokens per issue and per pipeline step. --write stamps the record. Exit 5 = over budget
+                                  --rescan recomputes the orchestrator rows from this machine's transcripts
   metrics [dir ...] [--since 90] [--window 30] [--json]
                                   First-pass rate, remediation, tokens by role, pipeline share of commits, code turnover
   verify [dir] [--issue ID | --range A..B] [--strict]

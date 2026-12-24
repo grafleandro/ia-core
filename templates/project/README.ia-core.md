@@ -18,7 +18,9 @@ Edit `ia-core.json`:
 - `git.commitPerTask` — `true` lets implementers make one Conventional Commit per task on the issue branch.
 - `enforcement.mode` — `warn` (default): nothing is refused; commits that change product files outside an issue get a warning. `block`: the coding tool cannot edit product files without an approved issue on the current branch, cannot `git push` or discard work, and git refuses unattributed commits. `off`: no checks. `enforcement.exempt` lists project-relative paths that never need an issue (for example `docs/`).
 - `budget.tokensPerIssue` — token budget per issue (`0` = none; a record's `budget:` overrides it). The pipeline stops with `needs-human-decision` when an issue passes it. The total counts input, output, cache writes and cache reads; calibrate it from `metrics` (median per issue) before setting it.
-- `pricing` — optional, USD per million tokens, keyed by a fragment of the model name: `{ "haiku": { "input": …, "output": …, "cacheWrite": …, "cacheRead": … } }`. Take the numbers from your provider's price page. Without a price for every model an issue used, its cost is shown as unknown rather than partial.
+- `budget.orchestratorContext` — when the orchestrator's own context passes this many tokens (default `150000`), it is warned once, the next time it hands work to an agent: delegate everything, and `/clear` at the next human stop. `0` turns it off. Every turn re-reads the whole context, so the orchestrator is where most of an issue's tokens go.
+- `budget.orchestratorTokens` — `ia-core usage` adds a note when the orchestrator itself spent more than this on one issue (default `20000000`). A note, never a stop. `0` turns it off.
+- `pricing` — optional, USD per million tokens, keyed by a fragment of the model name: `{ "haiku": { "input": …, "output": …, "cacheWrite": …, "cacheRead": … } }`. Empty means IA-Core's built-in Anthropic list prices (their date is printed in the Custo section). A table here replaces the built-in one: without a price for every model an issue used, its cost is shown as unknown rather than partial.
 
 ## What the hooks do
 

@@ -351,7 +351,7 @@ export function renderGraphSkill(flow: Flow, template: string): string {
     if (siblings.size) lines.push(`Runs in parallel with ${[...siblings].map((id) => ref(id)).join(', ')}: send them in one message.`);
     if (sources.size > 1) lines.push(`Starts after ${[...sources].map((id) => ref(id)).join(', ')} — wait for every one of them that ran.`);
     const instructions = node.instructions?.trim() || (node.type === 'approval'
-      ? 'Show the human what the previous step produced. Wait for an explicit answer; record it under Decisões with the date.'
+      ? 'Show the human what the previous step produced, ending with the resume line. Wait for an explicit answer; record it under Decisões with the date.'
       : `Invoke \`${node.agent}\` with only what this step needs. Record its result in the record.`);
     if (lines[lines.length - 1] !== '') lines.push('');
     lines.push(instructions, '');

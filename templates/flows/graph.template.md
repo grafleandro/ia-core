@@ -11,7 +11,7 @@ The human owns scope. You orchestrate; specialists do the work. This pipeline wa
 
 ## Run files and Histórico (every agent call)
 
-When invoking an agent, pass the run file path `.ia-core/runs/<ID>/NN-<agent>.md`: {{runFiles}}. Parallel steps add `-<group>` (A, B, …). Suffixes: `-v2`, `-v3` for a step revised after a human gate, `-c1`, `-c2`… for remediation cycles. The agent writes its full report there and returns the same report to you.
+When invoking an agent, pass the run file path `.ia-core/runs/<ID>/NN-<agent>.md`: {{runFiles}}. Parallel steps add `-<group>` (A, B, …). Suffixes: `-v2`, `-v3` for a step revised after a human gate, `-c1`, `-c2`… for remediation cycles. The agent writes its full report there and returns only its `Result:`, the lines you record and the path (the architect also returns its plan).
 
 After each call, append one line to `## Histórico` in the record:
 `- YYYY-MM-DD · NN · <agent> (<the agent's model>) · <result> · runs/<ID>/<file>.md`
@@ -24,8 +24,7 @@ Result is short: `ok`, `bloqueado: <why>`, `T01–T03 ok`, `S1 alta`, `needs-hum
    - exit 3 (outdated, not fixed): show its output. Stop.
    - exit 4 (`.ia-core` ignored by git): the record would not be versioned. Ask the human to remove it from `.gitignore`. Stop.
    - command not found: tell the human to run `npm install -g ia-core`; continue with a warning.
-2. Read `ia-core.json` → `commands` (test/lint/typecheck/build), `api.openapi`, `git.commitPerTask`.
-3. Resolve the issue. Given an ID: load its text from the prompt or repo; ask if missing. No ID: the request is a draft; infer the next ID from `.ia-core/issues/` (keep prefix, separator and zero-padding; default `WI-001`). If `<ID>.md` already exists, resume from its `phase`. Create the record now.
+2. Resolve the issue. Given an ID: load its text from the prompt or repo; ask if missing. No ID: the request is a draft; infer the next ID from `.ia-core/issues/` (keep prefix, separator and zero-padding; default `WI-001`). If `<ID>.md` already exists, resume from its `phase`; text after the ID answers the stop it waits at. Otherwise create the record now.
 
 ## Steps
 
@@ -45,8 +44,15 @@ Fill Limitações e handoff. Set `status: ready-for-human-review` when every cri
 1. `ia-core usage --issue <ID> --write` — writes `tokens` and the Custo section into the record; never write them yourself.
 2. `ia-core verify --issue <ID>` — checks the record. Fix every problem it lists; if one cannot be fixed, the issue is not ready.
 
-The human reviews, runs the app and accepts; you do not. Do not commit (unless `git.commitPerTask`), push, open a PR, merge or deploy. Finish by telling the human the status and the record path.
+The human reviews, runs the app and accepts; you do not. Do not commit (unless `git.commitPerTask`), push, open a PR, merge or deploy. Finish by telling the human the status and the record path, then the resume line.
 
-## Token rules
+## Human stops start a fresh session
 
-Pass each agent only what it needs — never the whole conversation. Agents answer in their fixed format within their line limit. Summarize into the record; never paste agent output into it — the run file already holds it. Do not re-read run files you just received. Read files only when a decision depends on them.
+Every turn re-reads your whole conversation. Before any human stop (a human gate, `needs-human-decision`, handoff), make sure the record holds what a fresh session needs, then end with: `Para continuar: /clear e depois /ia-core-issue <ID> <resposta>`. Text after the ID is the human's explicit answer to that stop. If they answer here instead, go on here.
+
+## Token rules — your context is the biggest cost
+
+Agents start fresh; whatever enters your context is paid again on every later turn.
+- Never read product code, run tests, lint or builds, or print diffs or logs; `git diff --name-only` lists changed files. Code and failures go to the step's agent.
+- Pass agents paths (record, run files, design file) and task IDs — never contents, the plan or another agent's report.
+- Summarize into the record; never paste agent output into it. Do not re-read it after your edits or open run files you just received. Keep messages to the human short.

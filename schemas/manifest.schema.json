@@ -51,7 +51,11 @@
     },
     "budget": {
       "type": "object",
-      "properties": { "tokensPerIssue": { "type": "number", "minimum": 0, "description": "Token budget per issue: input + output + cache writes + cache reads. 0 = no budget. A record's `budget:` overrides it." } },
+      "properties": {
+        "tokensPerIssue": { "type": "number", "minimum": 0, "description": "Token budget per issue: input + output + cache writes + cache reads. 0 = no budget. A record's `budget:` overrides it." },
+        "orchestratorContext": { "type": "number", "minimum": 0, "description": "Main-session context (tokens) above which the orchestrator is warned once, when it hands work to an agent. 0 = no warning. Default 150000." },
+        "orchestratorTokens": { "type": "number", "minimum": 0, "description": "Tokens the orchestrator itself may spend on one issue before `usage` adds a note (not an over-budget exit). 0 = no note. Default 20000000." }
+      },
       "additionalProperties": false
     },
     "pricing": {

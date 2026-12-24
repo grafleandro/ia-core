@@ -80,8 +80,8 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   assert.deepEqual(Object.keys(managed), ['schemaVersion', 'coreVersion', 'adapters', 'files'], 'no timestamp: the same version gives the same file on every machine');
   assert.ok(managed.files.some((file) => file.path === '.ia-core/bin/ia-core.mjs'), 'the project runtime is vendored and managed');
   assert.equal(spawnSync(process.execPath, [join(project, '.ia-core', 'bin', 'ia-core.mjs'), 'version'], { encoding: 'utf8' }).stdout.trim(), VERSION, 'the vendored runtime runs without the Core');
-  assert.deepEqual([manifest.enforcement, manifest.budget, manifest.pricing], [{ mode: 'warn', exempt: [] }, { tokensPerIssue: 0 }, {}]);
-  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\n');
+  assert.deepEqual([manifest.enforcement, manifest.budget, manifest.pricing], [{ mode: 'warn', exempt: [] }, { tokensPerIssue: 0, orchestratorContext: 150000, orchestratorTokens: 20000000 }, {}]);
+  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\nruns/*/.warned.json\n');
   assert.match(output, /Claude Code hooks installed in \.claude\/settings\.json/);
   const hooks = readJson(project, '.claude', 'settings.json').hooks;
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreToolUse', 'SubagentStop', 'Stop']);
@@ -177,7 +177,7 @@ test('check reports outdated installs and update migrates them with backups', ()
   assert.deepEqual(readJson(project, 'ia-core.json').models.claude, { strong: 'opus', medium: 'sonnet', cheap: 'haiku' }, 'missing models block is added');
   assert.equal(readJson(project, 'ia-core.json').coreVersion, VERSION);
   assert.deepEqual(readJson(project, 'ia-core.json').enforcement, { mode: 'warn', exempt: [] }, 'settings added in 0.3 are migrated in, non-blocking by default');
-  assert.deepEqual(readJson(project, 'ia-core.json').budget, { tokensPerIssue: 0 });
+  assert.deepEqual(readJson(project, 'ia-core.json').budget, { tokensPerIssue: 0, orchestratorContext: 150000, orchestratorTokens: 20000000 }, 'budget keys added later are migrated in');
   assert.equal(readJson(manifestPath).coreVersion, VERSION);
   run(['validate', project]);
   assert.match(run(['check', project]), /up to date/);
@@ -404,7 +404,7 @@ test('check updates an outdated project by itself, asks for a restart, and never
   const output = run(['check', project], 6);
   assert.match(output, /outdated \(installed 0\.1\.0[\s\S]*updating this project\.[\s\S]*Updated IA-Core 0\.1\.0 -> [\s\S]*up to date[\s\S]*Restart the session/);
   assert.deepEqual(readJson(project, '.ia-core', 'config.json'), { coreVersion: VERSION, issuesDirectory: '.ia-core/issues' }, 'the old checkout path is dropped');
-  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\n', 'update logs and backups stay on the machine');
+  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\nruns/*/.warned.json\n', 'update logs and backups stay on the machine');
   assert.match(run(['check', project]), /^IA-Core: up to date/, 'the next run goes straight on');
 
   // Two developers updating to the same version must not produce a git conflict.
@@ -517,9 +517,11 @@ test('the npm package ships the pipeline and nothing of the tech lead tooling', 
 
 test('always-loaded instructions stay within their word budget', () => {
   // Every word here is paid on every session or every agent call. Raise a ceiling only on purpose.
+  // 0.8.0 raised the skill (950 → 1100) and the agents (300 → 330) on purpose: the fresh-session, token and return rules
+  // they gained keep the orchestrator's context small, which is where most of an issue's tokens went.
   const words = (...parts) => read('templates', 'project', ...parts).split(/\s+/).filter(Boolean).length;
-  const budget = [[['CLAUDE.md'], 250], [['AGENTS.md'], 270], [['.claude', 'skills', 'ia-core-issue', 'SKILL.md'], 950]];
-  for (const name of AGENTS) budget.push([['.claude', 'agents', `${name}.md`], 300]);
+  const budget = [[['CLAUDE.md'], 250], [['AGENTS.md'], 270], [['.claude', 'skills', 'ia-core-issue', 'SKILL.md'], 1100]];
+  for (const name of AGENTS) budget.push([['.claude', 'agents', `${name}.md`], 330]);
   for (const [parts, ceiling] of budget) assert.ok(words(...parts) <= ceiling, `${parts.join('/')}: ${words(...parts)} words, ceiling ${ceiling}`);
 });
 

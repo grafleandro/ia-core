@@ -38,7 +38,9 @@
     "exempt": []
   },
   "budget": {
-    "tokensPerIssue": 0
+    "tokensPerIssue": 0,
+    "orchestratorContext": 150000,
+    "orchestratorTokens": 20000000
   },
   "pricing": {},
   "components": {
