@@ -43,7 +43,7 @@
     "orchestratorTokens": 20000000
   },
   "pricing": {},
-  "components": {
-    "obsidian": true
+  "memory": {
+    "maxNotes": 40
   }
 }

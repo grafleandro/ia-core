@@ -289,7 +289,7 @@ test('a skill on an agent: offered from this machine, installed into the project
       updateWorkspace(root);
       const claude = read(root, '.claude', 'agents', 'ia-architect.md');
       assert.doesNotMatch(claude, /^skills:/m, 'no preload: Claude Code would inject the whole skill');
-      assert.match(claude, /## Skills\n.*\n- `skill-creator` — Create new skills and improve them\. → `\.claude\/skills\/skill-creator\/SKILL\.md`\n$/);
+      assert.match(claude, /## Skills\n.*\n- `skill-creator` — Create new skills and improve them\. → `\.claude\/skills\/skill-creator\/SKILL\.md`\n\n## Project memory\n/);
       assert.doesNotMatch(claude, /ghost/, 'a skill that is not installed is left out: the agent works with what it has');
       assert.match(read(root, '.codex', 'agents', 'ia_architect.toml'), /\.agents\/skills\/skill-creator\/SKILL\.md/);
       assert.match(read(root, '.agents', 'agents', 'ia-architect.md'), /\.agents\/skills\/skill-creator\/SKILL\.md/);
@@ -301,21 +301,29 @@ test('a skill on an agent: offered from this machine, installed into the project
   }
 });
 
-test('Obsidian is a default component: .ia-core is a vault with a home note and a view of the issues; switching it off removes them', () => project((root) => {
-  assert.equal(JSON.parse(read(root, 'ia-core.json')).components.obsidian, true);
-  assert.match(read(root, '.ia-core', 'IA-Core.md'), /!\[\[IA-Core\.base\]\]/);
-  assert.match(read(root, '.ia-core', 'IA-Core.base'), /file\.inFolder\("issues"\)/);
-  assert.deepEqual(JSON.parse(read(root, '.ia-core', '.obsidian', 'app.json')).userIgnoreFilters.slice(0, 2), ['bin/', 'updates/']);
-  assert.match(read(root, '.ia-core', '.gitignore'), /^\.obsidian\/workspace\*\.json$/m);
-  assert.equal(studio.studioState(root).components.obsidian, true);
-  studio.setComponent(root, 'obsidian', false);
+test('update takes the Obsidian component (removed in 0.10) out of a project that had it', () => project((root) => {
+  // What 0.9 left: the two managed notes, the switch in ia-core.json, the seeded vault settings and the ignore line.
+  const manifestPath = join(root, '.ia-core', 'managed-files.json');
+  const manifest = JSON.parse(read(manifestPath));
+  for (const name of ['IA-Core.md', 'IA-Core.base']) { writeFileSync(join(root, '.ia-core', name), 'nota'); manifest.files.push({ path: `.ia-core/${name}`, sha256: 'x', adapter: 'claude' }); }
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  const config = JSON.parse(read(root, 'ia-core.json'));
+  writeFileSync(join(root, 'ia-core.json'), JSON.stringify({ ...config, components: { obsidian: true } }));
+  mkdirSync(join(root, '.ia-core', '.obsidian'));
+  writeFileSync(join(root, '.ia-core', '.obsidian', 'app.json'), JSON.stringify({ userIgnoreFilters: ['bin/', 'updates/', 'managed-files.json', 'config.json', 'flow-limits.json'] }));
+  writeFileSync(join(root, '.ia-core', '.gitignore'), `${read(root, '.ia-core', '.gitignore')}.obsidian/workspace*.json\n`);
+  assert.equal(studio.studioState(root).components, undefined);
   updateWorkspace(root);
   assert.ok(!existsSync(join(root, '.ia-core', 'IA-Core.md')) && !existsSync(join(root, '.ia-core', 'IA-Core.base')), 'managed notes removed');
-  assert.ok(existsSync(join(root, '.ia-core', '.obsidian', 'app.json')), 'the person\'s Obsidian settings are kept');
-  studio.setComponent(root, 'obsidian', true);
+  assert.ok(!existsSync(join(root, '.ia-core', '.obsidian')), 'the untouched seed goes too');
+  assert.doesNotMatch(read(root, '.ia-core', '.gitignore'), /obsidian/);
+  assert.equal(JSON.parse(read(root, 'ia-core.json')).components, undefined, 'the switch is dropped, so validation passes');
+  // A vault the person opened keeps its settings.
+  mkdirSync(join(root, '.ia-core', '.obsidian'));
+  writeFileSync(join(root, '.ia-core', '.obsidian', 'app.json'), '{}');
+  writeFileSync(join(root, '.ia-core', '.obsidian', 'workspace.json'), '{}');
   updateWorkspace(root);
-  assert.ok(existsSync(join(root, '.ia-core', 'IA-Core.md')), 'back on');
-  assert.throws(() => studio.setComponent(root, 'notion', true), /componente desconhecido/);
+  assert.ok(existsSync(join(root, '.ia-core', '.obsidian', 'workspace.json')));
 }));
 
 // ---------------------------------------------------------------- export, import, machine library

@@ -8,7 +8,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statS
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AGENT_NAMES, COMPONENTS, RUNTIME_VERSION, SKILL_RULE, agentFacts, agentSkillNames, componentsOf, customAgentNames, flowProblem, missingSkills, projectAdapters, selectedFlowName, skillDescription, skillDirs, updateWorkspace, type Component } from './runtime.js';
+import { AGENT_NAMES, RUNTIME_VERSION, SKILL_RULE, agentFacts, agentSkillNames, customAgentNames, flowProblem, missingSkills, projectAdapters, selectedFlowName, skillDescription, skillDirs, updateWorkspace } from './runtime.js';
 import { BASELINE_PREFIX, baselineFlow, baselineVersions, defaultAsGraph, defaultChanges, deletedFlows, flowHistory, flowsDir, recordDefault, restoreFlow, snapshotFlow } from './flowstore.js';
 import { NAME_RULE, PROMPT_LIMITS, isGraphFlow, loadFlow, renderGraphSkill, renderSkill, runFiles, toGraphFlow, validateFlow, type Flow, type FlowGraph, type FlowIssue } from './flow.js';
 import { eventsFile, issueRecord, issueRecords, readUsage, totalTokens, type LiveEvent } from './project.mjs';
@@ -117,7 +117,6 @@ export function studioState(root: string): unknown {
     problem: flowProblem(root) ?? null,
     agents,
     skills: skillCatalog(root, agents.flatMap((agent) => agent.skills)),
-    components: componentsOf(root),
     models: config.models ?? null,
     knobs: { enforcement: config.enforcement ?? null, budget: config.budget ?? null },
   };
@@ -316,14 +315,6 @@ export function installSkill(root: string, name: string): string[] {
     copied.push(slash(join(dir, name)));
   }
   return copied;
-}
-
-/** Switch an optional component (e.g. obsidian) in ia-core.json; Aplicar then installs or removes its files. */
-export function setComponent(root: string, name: string, on: boolean): void {
-  if (!COMPONENTS.includes(name as Component)) throw new Error(`componente desconhecido: ${name}`);
-  const config = readConfig(root);
-  config.components = { ...(typeof config.components === 'object' && config.components ? config.components as Record<string, unknown> : {}), [name]: Boolean(on) };
-  writeFileSync(join(root, 'ia-core.json'), `${JSON.stringify(config, null, 2)}\n`, 'utf8');
 }
 
 /** Regenerate the installed files (SKILL.md + agents + step limits) from the selected flow and the agents. */
@@ -652,7 +643,6 @@ export function studioServer(root: string): Server {
           if (url.pathname === '/api/agent') { saveAgentOverride(root, name, body as unknown as Parameters<typeof saveAgentOverride>[2]); return json(200, { ok: true }); }
           if (url.pathname === '/api/agent/reset') { resetAgent(root, name); return json(200, { ok: true }); }
           if (url.pathname === '/api/skill/install') { return json(200, { ok: true, copied: installSkill(root, name) }); }
-          if (url.pathname === '/api/component') { setComponent(root, name, body.on === true); return json(200, { ok: true }); }
           if (url.pathname === '/api/apply') { return json(200, { ok: true, code: applyStudio(root) }); }
           const importOptions: ImportOptions = { as: body.as ? String(body.as) : undefined, replace: body.replace === true, replaceAgents: body.replaceAgents === true };
           if (url.pathname === '/api/import') { return json(200, { ok: true, ...importFlow(root, body.pack, importOptions) }); }

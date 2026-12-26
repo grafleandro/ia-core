@@ -40,10 +40,6 @@ The default pipeline above is read-only. Clone it (or start empty) and draw your
 
 **Skills on an agent.** Give an agent skills (e.g. `skill-creator` on the architect). Its prompt then lists each skill with its path, to read only when the task needs it, so a skill costs tokens only when used. A skill must be in the project for every tool to see it: the studio finds it on this machine (`~/.claude/skills`, `~/.agents/skills`, `~/.codex/skills`, Claude Code plugins) and offers to copy it to `.claude/skills` and `.agents/skills`, where it goes with the repository. A skill not installed is left out of the prompt, with a warning: the agent works with what it has.
 
-## Obsidian (default component)
-
-`.ia-core` is an Obsidian vault: open the folder in Obsidian to browse records, run files and flows. `.ia-core/IA-Core.md` is the home note, and `.ia-core/IA-Core.base` is a Bases view of the issues (waiting for you, in progress, all) built from the records' frontmatter. Both are managed. `.ia-core/.obsidian/app.json` is written once to hide IA-Core's machinery and is then yours; Obsidian's workspace files are git-ignored. Switch it off with `"components": { "obsidian": false }` in `ia-core.json` (or in the studio), then `update`.
-
 ## Governance (0.3)
 
 Everything here is done by scripts and hooks, so it costs no tokens.
@@ -54,6 +50,7 @@ Everything here is done by scripts and hooks, so it costs no tokens.
 | And with Antigravity? | Antigravity logs every conversation, each subagent included, to `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript_full.jsonl`: one line per model call with model, input, cached input and output tokens. The hooks in `.agents/hooks.json` record each subagent's calls under the run file it was given and the main conversation's calls by the same claims rule; at handoff `ia-core usage` also reads the logs on the machine (same keys, nothing counted twice). Gemini models have no built-in price: add them to `pricing` for USD. On an Antigravity build without these logs, `usage` falls back to the context ledger of its SQLite DBs (**context tokens, not cost**, in a separate `## Contexto (Antigravity)` section). |
 | Which commits came through the pipeline? | A git `commit-msg` hook adds an `IA-Core-Issue: <ID>` trailer (from the `issue/<ID>` branch or the staged record). Exceptions carry `IA-Core-Bypass: <reason>`. |
 | Is the pipeline being followed? | `enforcement.mode`: `warn` (default) reports, `block` refuses — the coding tool cannot edit product files without an approved issue, push or discard work, and git refuses unattributed commits. `ia-core verify --range` is the same audit for CI. |
+| Does the pipeline learn? | `.ia-core/memory.md`, the same for every tool and model: every agent reads it first, an agent may leave up to two `Memory:` lines in its run file, and the handoff moves them into the file, stamped and deduplicated, for you to review in the diff. `memory.maxNotes` (default 40, about 1k tokens per agent call) caps it; older notes move to an archive no agent reads. |
 | Is quality holding? | `ia-core metrics`: first-pass rate, remediation cycles, tokens by role, pipeline share of commits and lines, and code turnover — lines rewritten or deleted within 30 days, pipeline vs outside. |
 | How is the team doing? | `ia-core summary <dir> <dir> …` and `ia-core metrics <dir> …` roll several projects up; `--json` feeds a dashboard. |
 
@@ -82,6 +79,8 @@ Every pipeline run starts with `ia-core check .`, and `check` repairs what it fi
 2. **The project.** When the project's IA-Core files are behind the CLI, it runs `update`: skill, agents, runtime and hooks are refreshed, with backups in `.ia-core/updates/` (git-ignored). When files the session already loaded changed, it exits 6 and the agent asks for a session restart. The developer commits the changed files; teammates get them through git.
 3. **The clone.** It installs the git hook in a fresh clone.
 
+On Claude Code, run `/doctor prompt-audit` now and then: it finds instructions in `CLAUDE.md`, rules, skills and agents that went stale, point to files that no longer exist, or contradict each other.
+
 It never writes an older version over a newer one. `ia-core check . --no-update` only reports; `IA_CORE_NO_SELF_UPDATE=1` keeps the installed CLI version (use it where installs are controlled). Exit codes: 0 current · 6 updated, restart · 3 outdated and not fixed · 4 `.ia-core` git-ignored.
 
 What this means for whoever publishes: a new version on npm reaches every project on its next issue, with no review step in between. Publish from an account with two-factor authentication, and treat a release as a change to every team's agents.
@@ -105,7 +104,9 @@ The last four also run inside a project without the CLI installed: `node .ia-cor
 
 | Path | Owner | Purpose |
 | --- | --- | --- |
-| `CLAUDE.md` / `AGENTS.md` | IA-Core | Points the tool at the skill |
+| `CLAUDE.md` / `AGENTS.md` | merged | IA-Core's block (between `<!-- ia-core:start -->` and `<!-- ia-core:end -->`) points the tool at the skill; the rest of the file is the team's |
+| `README.ia-core.md` | IA-Core | The in-project guide, kept current by `update` |
+| `.ia-core/memory.md` | project (versioned) | Project memory every agent reads: `Fixas` (yours) and `Aprendidas` (the agents' `Memory:` lines, added at handoff); older notes go to `memory-archive.md` |
 | `.claude/agents/ia-*.md` (or `.codex/agents/*.toml`, `.agents/agents/ia-*.md`) | IA-Core | Six specialists: architect, tester, designer, implementer, security, reviewer |
 | `.claude/skills/ia-core-issue/` (or `.agents/skills/…`) | IA-Core | The pipeline + `reference/issue-record.md` + `reference/definition-of-done.md` |
 | `ia-core.json` | project | Commands, model tiers, OpenAPI path, git policy, selected `flow` |
@@ -113,7 +114,6 @@ The last four also run inside a project without the CLI installed: `node .ia-cor
 | `~/.ia-core/flows/<project>/<flow>.json` | this machine (outside the project) | Library: the pack of every flow applied or exported, to import elsewhere |
 | `.ia-core/flows/.history/`, `.ia-core/flows/.defaults/` | project (versioned) | Earlier versions of each flow, and the default each flow was cloned from |
 | `.ia-core/flow-limits.json` | IA-Core (versioned) | Step limits of the selected flow, read by `ia-core usage` |
-| `.ia-core/IA-Core.md`, `.ia-core/IA-Core.base` | IA-Core (versioned) | Obsidian home note and issues view (component `obsidian`, on by default) |
 | `.claude/skills/<name>`, `.agents/skills/<name>` | Project (versioned) | Skills given to agents in the studio, copied into the project |
 | `.ia-core/issues/<ID>.md` | project (versioned) | The record: request, decisions, plan, criteria → evidence, verification, findings, history of agent calls, handoff |
 | `.ia-core/runs/<ID>/NN-<agent>.md` | project (versioned) | Full report of each agent call, written by the agent; indexed by the record's Histórico |

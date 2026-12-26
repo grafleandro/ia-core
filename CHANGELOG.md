@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.0 — 2026-12-26
+
+Memória do projeto igual em toda ferramenta, o `CLAUDE.md`/`AGENTS.md` de volta para o time, e o Obsidian fora. Base: avaliação das páginas de memória e de boas práticas do Claude Code.
+
+### Added
+- **Memória do projeto em `.ia-core/memory.md`**, a mesma no Claude Code, no Codex e no Antigravity, com qualquer modelo.
+  - Todo agente (os seis do IA-Core, os personalizados e os do Studio) recebe uma seção "Project memory" no prompt: ler o arquivo antes de começar e, quando aprendeu algo que o código e o record não mostram, deixar até duas linhas `Memory: <fato>` no run file.
+  - No handoff, `usage --issue <ID> --write` move essas linhas para `## Aprendidas`, com data, issue e papel, sem repetir o que já está no arquivo, no arquivo morto ou o que esta issue já deu (uma nota que você apagou não volta). Imprime quantas entraram; o orquestrador repassa essa linha. O orquestrador nunca lê a memória.
+  - `## Fixas` é sua. Acima de `memory.maxNotes` (padrão 40, cerca de 1k tokens por chamada de agente) as notas mais antigas vão para `.ia-core/memory-archive.md`, que nenhum agente lê. `0` desliga.
+  - O `init` e o `update` criam o arquivo uma vez; ele é do projeto e nunca é sobrescrito.
+
+### Changed
+- **`CLAUDE.md` e `AGENTS.md` são do time.** O IA-Core mantém só um bloco marcado no topo (`<!-- ia-core:start -->` … `<!-- ia-core:end -->`, comentários que o Claude Code não carrega), e o `update` reescreve só esse bloco.
+  - Antes, um projeto que já tinha `CLAUDE.md` ou `AGENTS.md` nunca recebia as instruções do IA-Core, e o `check` dizia "up to date". Agora o bloco entra no topo do arquivo e o `check` acusa bloco ausente ou desatualizado.
+  - Projetos da 0.9 (arquivo inteiro do IA-Core): o `update` guarda o arquivo no backup e o recomeça só com o bloco. Se você tinha editado, ele avisa: copie suas linhas de volta, fora do bloco.
+- **`CLAUDE.md` e `AGENTS.md` mais curtos** (250 → 176 e 256 → 194 palavras): saíram regras que a skill já dá. São pagos em toda sessão e em toda chamada de subagente.
+- **`README.ia-core.md` passa a ser gerenciado**, então dicas novas chegam aos projetos existentes. O `update` assume o arquivo com backup. Dicas novas: memória, o bloco do `CLAUDE.md`, `/doctor prompt-audit` e um reporter de testes silencioso em `commands.test`.
+
+### Removed
+- **Componente Obsidian.** Saem a nota `IA-Core.md`, a visão `IA-Core.base`, a chave `components` do `ia-core.json` e a caixa no Studio. O `update` remove as duas notas (com backup em `.ia-core/updates/backups/`), tira `components` do `ia-core.json`, apaga a linha `.obsidian/workspace*.json` do `.ia-core/.gitignore` e apaga `.ia-core/.obsidian/` quando só tem o `app.json` que o IA-Core criou. Um vault que você abriu fica como está.
+
 ## 0.9.0 — 2026-12-24
 
 O Antigravity passa a ser medido e guardado como o Claude Code. Base: o levantamento de um dev que usa o plugin do Antigravity no VS Code, conferido com a página oficial de hooks.

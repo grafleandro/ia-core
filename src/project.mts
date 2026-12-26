@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const VERSION = '0.9.0';
+export const VERSION = '0.10.0';
 export const EXIT = { ok: 0, error: 1, usage: 2, outdated: 3, ignored: 4, overBudget: 5, updated: 6 } as const;
 
 // ---------------------------------------------------------------- helpers
@@ -48,10 +48,12 @@ const listLines = (section: string): string[] => section.match(/^\s*-\s+\S.*$/gm
 
 export type Mode = 'off' | 'warn' | 'block';
 export type Price = { input: number; output: number; cacheWrite: number; cacheRead: number };
-export type ProjectConfig = { enforcement: { mode: Mode; exempt: string[] }; budget: { tokensPerIssue: number; orchestratorContext: number; orchestratorTokens: number }; pricing: Record<string, Price>; defaultPricing: boolean };
+export type ProjectConfig = { enforcement: { mode: Mode; exempt: string[] }; budget: { tokensPerIssue: number; orchestratorContext: number; orchestratorTokens: number }; pricing: Record<string, Price>; defaultPricing: boolean; memory: { maxNotes: number } };
 export const MODES: readonly Mode[] = ['off', 'warn', 'block'];
 /** Context size (tokens) of the main session above which the orchestrator is warned; 0 turns the warning off. */
 export const DEFAULT_ORCHESTRATOR_CONTEXT = 150_000;
+/** Learned notes kept in .ia-core/memory.md (about 1k tokens at 40); older ones move to the archive. 0 turns memory off. */
+export const DEFAULT_MEMORY_NOTES = 40;
 /** Tokens the orchestrator may spend on one issue before `usage` reports it (a note, not an over-budget exit); 0 turns it off. */
 export const DEFAULT_ORCHESTRATOR_TOKENS = 20_000_000;
 /**
@@ -69,7 +71,7 @@ export const DEFAULT_PRICING: Record<string, Price> = {
 
 /** ia-core.json settings this runtime reads; anything missing or malformed falls back to the default. */
 export function projectConfig(root: string): ProjectConfig {
-  const config: ProjectConfig = { enforcement: { mode: 'warn', exempt: [] }, budget: { tokensPerIssue: 0, orchestratorContext: DEFAULT_ORCHESTRATOR_CONTEXT, orchestratorTokens: DEFAULT_ORCHESTRATOR_TOKENS }, pricing: {}, defaultPricing: false };
+  const config: ProjectConfig = { enforcement: { mode: 'warn', exempt: [] }, budget: { tokensPerIssue: 0, orchestratorContext: DEFAULT_ORCHESTRATOR_CONTEXT, orchestratorTokens: DEFAULT_ORCHESTRATOR_TOKENS }, pricing: {}, defaultPricing: false, memory: { maxNotes: DEFAULT_MEMORY_NOTES } };
   try {
     const data = readJson<Record<string, unknown>>(join(root, 'ia-core.json'));
     if (isRecord(data.enforcement)) {
@@ -79,6 +81,7 @@ export function projectConfig(root: string): ProjectConfig {
     if (isRecord(data.budget) && typeof data.budget.tokensPerIssue === 'number' && data.budget.tokensPerIssue > 0) config.budget.tokensPerIssue = data.budget.tokensPerIssue;
     if (isRecord(data.budget) && typeof data.budget.orchestratorContext === 'number' && data.budget.orchestratorContext >= 0) config.budget.orchestratorContext = data.budget.orchestratorContext;
     if (isRecord(data.budget) && typeof data.budget.orchestratorTokens === 'number' && data.budget.orchestratorTokens >= 0) config.budget.orchestratorTokens = data.budget.orchestratorTokens;
+    if (isRecord(data.memory) && typeof data.memory.maxNotes === 'number' && data.memory.maxNotes >= 0) config.memory.maxNotes = Math.floor(data.memory.maxNotes);
     if (isRecord(data.pricing)) {
       const number = (value: unknown): number => typeof value === 'number' && value >= 0 ? value : 0;
       for (const [model, price] of Object.entries(data.pricing)) if (isRecord(price)) config.pricing[model.toLowerCase()] = { input: number(price.input), output: number(price.output), cacheWrite: number(price.cacheWrite), cacheRead: number(price.cacheRead) };
@@ -991,6 +994,73 @@ function contextSection(rows: ContextRow[]): string {
   return lines.join('\n');
 }
 
+// ---------------------------------------------------------------- memory: what one issue's agents learned, for the next issues
+
+export const MEMORY_FILE = '.ia-core/memory.md';
+export const MEMORY_ARCHIVE = '.ia-core/memory-archive.md';
+/** Same file for every tool and model: each agent reads it (one line in its prompt), the handoff fills it, the human prunes it. */
+export const MEMORY_TEMPLATE = '# Memória do projeto\n\n<!-- Todo agente do IA-Core lê este arquivo antes de começar. "Fixas" é sua. "Aprendidas" o handoff preenche com as linhas `Memory:` dos run files; apague o que deixou de valer e transforme o que vale sempre em teste, lint ou CODING_STANDARDS.md. -->\n\n## Fixas\n\n## Aprendidas\n';
+const MEMORY_LINE = /^[ \t>*-]*\**(?:Memory|Memória)\**:\**[ \t]*(.+?)[ \t]*$/gim;
+const MEMORY_MAX_CHARS = 200;
+/** A note's text without the `date · issue · role ·` stamp, folded for comparison. */
+const noteKey = (line: string): string => line.replace(/^\s*-\s*/, '').replace(/^\d{4}-\d\d-\d\d · [^·]+ · [^·]+ · /, '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+/** True for what an agent writes when it has nothing to leave. */
+const emptyNote = (text: string): boolean => /^(?:<.*>|-|—|none|nenhum[a]?|n\/a|nada)\.?$/i.test(text.trim());
+
+/**
+ * Moves the `Memory:` lines of an issue's run files into the "Aprendidas" section of .ia-core/memory.md, stamped with the date,
+ * the issue and the role. Runs at handoff (usage --write); a note already in the file, in the archive or harvested from this
+ * issue before (so one the human deleted does not come back) is skipped. Past `maxNotes`, the oldest move to the archive.
+ */
+export function collectMemory(root: string, id: string, maxNotes: number, today = new Date().toISOString().slice(0, 10)): { added: number; archived: number } {
+  const result = { added: 0, archived: 0 };
+  const dir = join(root, '.ia-core', 'runs', id);
+  if (maxNotes <= 0 || !existsSync(dir)) return result;
+  const harvestedPath = join(dir, '.memory-harvested');
+  const harvested = new Set(existsSync(harvestedPath) ? readFileSync(harvestedPath, 'utf8').split(/\r?\n/).filter(Boolean) : []);
+  const file = join(root, MEMORY_FILE);
+  const archiveFile = join(root, MEMORY_ARCHIVE);
+  const current = existsSync(file) ? readFileSync(file, 'utf8') : MEMORY_TEMPLATE;
+  const archive = existsSync(archiveFile) ? readFileSync(archiveFile, 'utf8') : '';
+  const known = new Set([...current.split(/\r?\n/), ...archive.split(/\r?\n/)].filter((line) => /^\s*-\s+\S/.test(line)).map(noteKey));
+  const fresh: string[] = [];
+  for (const name of readdirSync(dir).filter((entry) => /^\d\d-.*\.md$/.test(entry)).sort()) {
+    const role = agentOfRun(name).replace(/^ia-/, '');
+    for (const match of readFileSync(join(dir, name), 'utf8').matchAll(MEMORY_LINE)) {
+      let text = match[1].replace(/\s+/g, ' ').trim();
+      if (!text || emptyNote(text)) continue;
+      if (text.length > MEMORY_MAX_CHARS) text = `${text.slice(0, MEMORY_MAX_CHARS - 1)}…`;
+      const key = noteKey(text);
+      if (!key || known.has(key) || harvested.has(key)) continue;
+      known.add(key); harvested.add(key);
+      fresh.push(`- ${today} · ${id} · ${role} · ${text}`);
+    }
+  }
+  if (!fresh.length) return result;
+  // The notes live under "## Aprendidas" (added at the end when the human removed the heading); "## Fixas" is never touched.
+  const lines = current.replace(/\s*$/, '\n').split('\n');
+  if (lines[lines.length - 1] === '') lines.pop();
+  let start = lines.findIndex((line) => /^##\s+Aprendidas\s*$/i.test(line));
+  if (start < 0) { lines.push('', '## Aprendidas'); start = lines.length - 1; }
+  let end = lines.findIndex((line, index) => index > start && /^#{1,2}\s/.test(line));
+  if (end < 0) end = lines.length;
+  const section = lines.slice(start + 1, end).filter((line) => line.trim());
+  const notes = [...section, ...fresh];
+  const bullets = notes.filter((line) => /^\s*-\s+\S/.test(line));
+  const overflow = Math.max(0, bullets.length - maxNotes);
+  const moved = bullets.slice(0, overflow);
+  const kept = notes.filter((line) => !moved.includes(line));
+  const next = [...lines.slice(0, start + 1), '', ...kept, ...(end < lines.length ? ['', ...lines.slice(end)] : [])].join('\n').replace(/\n{3,}/g, '\n\n');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${next.replace(/\s*$/, '')}\n`, 'utf8');
+  if (moved.length) {
+    const head = archive || '# Memória do projeto · arquivo\n\nNotas que saíram de memory.md por idade. Nenhum agente lê este arquivo.\n';
+    writeFileSync(archiveFile, `${head.replace(/\s*$/, '')}\n${moved.join('\n')}\n`, 'utf8');
+  }
+  writeFileSync(harvestedPath, `${[...harvested].join('\n')}\n`, 'utf8');
+  return { added: fresh.length, archived: moved.length };
+}
+
 function usageCommand(root: string, options: Options): number {
   const config = projectConfig(root);
   if (options.flags.has('rescan')) return rescanUsage(root, config);
@@ -1021,6 +1091,7 @@ function usageCommand(root: string, options: Options): number {
   const over = (budget > 0 && usage.tokens >= budget) || limits.length > 0;
   // Older Antigravity builds keep no conversation log: then only the context ledger of its SQLite DBs is left.
   const context = agConversations ? [] : captureAntigravity(root, id, since, options.flags.has('write'));
+  let memory: { added: number; archived: number } | null = null;
   if (options.flags.has('write')) {
     let markdown = record.markdown;
     const values: Record<string, string> = {};
@@ -1036,6 +1107,7 @@ function usageCommand(root: string, options: Options): number {
       markdown = setSection(markdown, 'Contexto (Antigravity)', contextSection(context), 'Limitações e handoff');
     }
     if (markdown !== record.markdown || Object.keys(values).length) writeFileSync(record.file, setFrontmatter(markdown, values), 'utf8');
+    memory = collectMemory(root, id, config.memory.maxNotes);
   }
   if (options.flags.has('json')) console.log(JSON.stringify({ id, tokens: usage.tokens, ...usage.total, unknown: usage.unknown, costUsd: usage.cost, budget: budget || null, overBudget: over, limits, rows: usage.rows, antigravity: context.length ? { contextPeak: contextPeak(context), models: contextModels(context), rows: context } : null }, null, 2));
   else {
@@ -1047,6 +1119,7 @@ function usageCommand(root: string, options: Options): number {
       console.log(parts.join(' · '));
     }
     for (const line of limits) console.log(`IA-Core limit reached · ${line}`);
+    if (memory?.added) console.log(`IA-Core memory: ${memory.added} nota(s) nova(s) em ${MEMORY_FILE} — revise no diff${memory.archived ? ` · ${memory.archived} antiga(s) movida(s) para ${MEMORY_ARCHIVE}` : ''}`);
     const note = orchestratorNote(usage.rows, config);
     if (note) console.log(`IA-Core note · ${note}`);
     if (context.length) console.log(`IA-Core context ${id}: Antigravity ${compact(contextPeak(context))} tokens de contexto (pico) · ${context.length} conversa(s) · ${contextModels(context).join(', ') || 'modelo desconhecido'} · contabilidade de contexto, não custo`);
@@ -1623,6 +1696,7 @@ export const PROJECT_HELP = `  summary [dir ...] [--json]      Issue table per p
   usage [dir] [--issue ID] [--write] [--json] | --rescan
                                   Tokens per issue and per pipeline step. --write stamps the record. Exit 5 = over budget
                                   --rescan recomputes the orchestrator rows from this machine's transcripts
+                                  --write also moves the agents' Memory: lines into .ia-core/memory.md
   metrics [dir ...] [--since 90] [--window 30] [--json]
                                   First-pass rate, remediation, tokens by role, pipeline share of commits, code turnover
   verify [dir] [--issue ID | --range A..B] [--strict]

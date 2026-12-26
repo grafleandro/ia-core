@@ -567,3 +567,38 @@ test('metrics: pipeline share of commits and code turnover from git history', { 
   assert.match(text, /Turnover 30d\s+pipeline 50\.0% \(5 of 10 lines\) · outside 24\.0% \(6 of 25 lines\) · ratio 2\.08x · 4 commit\(s\) older than 30d/);
   assert.match(core(project, ['metrics', '--since', '10', '--window', '5']), /Commits\s+pipeline 1 \(100%\)[\s\S]*no commit older than 5d yet/);
 }));
+
+test('memory: the handoff moves the agents\' Memory: lines into .ia-core/memory.md, once, under a cap', () => workspace((project) => {
+  install(project, { memory: { maxNotes: 3 } });
+  record(project, 'WI-001');
+  const runs = join(project, '.ia-core', 'runs', 'WI-001');
+  mkdirSync(runs, { recursive: true });
+  writeFileSync(join(runs, '02-tester-write.md'), '# WI-001 · ia-tester write\nMemory: `npm test` hangs without REDIS_URL; use `.env.test`.\n- Memory: none\n');
+  writeFileSync(join(runs, '04-implementer-A.md'), '# WI-001 · ia-implementer A\n**Memory:** Dates go through `src/lib/date.ts`, never `new Date()` in handlers.\nMemory: npm test hangs without REDIS_URL — use .env.test\nMemory: <fact>\n');
+  writeFileSync(join(project, '.ia-core', 'memory.md'), '# Memória do projeto\n\n## Fixas\n- Nunca rode migrations em produção.\n\n## Aprendidas\n- 2026-11-01 · WI-000 · tester · old note\n');
+
+  const output = core(project, ['usage', '--issue', 'WI-001', '--write']);
+  assert.match(output, /IA-Core memory: 2 nota\(s\) nova\(s\) em \.ia-core\/memory\.md — revise no diff/);
+  const today = new Date().toISOString().slice(0, 10);
+  assert.equal(read(project, '.ia-core', 'memory.md'), `# Memória do projeto\n\n## Fixas\n- Nunca rode migrations em produção.\n\n## Aprendidas\n\n- 2026-11-01 · WI-000 · tester · old note\n- ${today} · WI-001 · tester · \`npm test\` hangs without REDIS_URL; use \`.env.test\`.\n- ${today} · WI-001 · implementer · Dates go through \`src/lib/date.ts\`, never \`new Date()\` in handlers.\n`, 'stamped, the near-duplicate and the placeholders skipped, Fixas untouched');
+
+  // A second handoff adds nothing, and a note the human deleted does not come back.
+  writeFileSync(join(project, '.ia-core', 'memory.md'), read(project, '.ia-core', 'memory.md').replace(/^.*Dates go through.*\n/m, ''));
+  assert.doesNotMatch(core(project, ['usage', '--issue', 'WI-001', '--write']), /IA-Core memory/);
+  assert.doesNotMatch(read(project, '.ia-core', 'memory.md'), /Dates go through/);
+
+  // Past the cap the oldest learned notes move to the archive, which no agent reads.
+  record(project, 'WI-002');
+  mkdirSync(join(project, '.ia-core', 'runs', 'WI-002'));
+  writeFileSync(join(project, '.ia-core', 'runs', 'WI-002', '06-reviewer.md'), 'Memory: The API returns 422, not 400, on validation errors.\nMemory: Feature flags live in `config/flags.json`.\n');
+  assert.match(core(project, ['usage', '--issue', 'WI-002', '--write']), /2 nota\(s\) nova\(s\)[^\n]*· 1 antiga\(s\) movida\(s\) para \.ia-core\/memory-archive\.md/);
+  const memory = read(project, '.ia-core', 'memory.md');
+  assert.equal(memory.match(/^- \d{4}/gm).length, 3);
+  assert.doesNotMatch(memory, /old note/);
+  assert.match(read(project, '.ia-core', 'memory-archive.md'), /Nenhum agente lê este arquivo\.\n- 2026-11-01 · WI-000 · tester · old note\n$/);
+
+  // maxNotes 0 turns memory off.
+  install(project, { memory: { maxNotes: 0 } });
+  writeFileSync(join(project, '.ia-core', 'runs', 'WI-002', '07-tester-run.md'), 'Memory: something new\n');
+  assert.doesNotMatch(core(project, ['usage', '--issue', 'WI-002', '--write']), /IA-Core memory/);
+}));

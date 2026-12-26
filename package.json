@@ -1,13 +1,13 @@
 {
   "name": "ia-core",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "type": "module",
   "description": "Engineering pipeline for AI-assisted implementation: architect, TDD, parallel implementers, security, review, verification — on cheap models with few tokens, measured and enforced per issue",
   "license": "MIT",
   "engines": { "node": ">=20" },
   "bin": { "ia-core": "dist/cli.js" },
   "files": ["dist/", "templates/flows/",
-    "templates/studio/", "templates/obsidian/",
+    "templates/studio/",
     "templates/project/", "schemas/", "docs/", "CHANGELOG.md"],
   "keywords": ["claude-code", "codex", "antigravity", "ai-agents", "tdd", "engineering-pipeline", "governance"],
   "scripts": {

@@ -65,10 +65,10 @@ For blockers: send them to the affected `ia-implementer` only, then re-run **onl
 ## 8. Handoff
 
 Fill Limitações e handoff. Set `status: ready-for-human-review` when every criterion has evidence, all defined commands pass, and no blocker remains. Then run, in order:
-1. `ia-core usage --issue <ID> --write` — writes `tokens` and the Custo section into the record; never write them yourself.
+1. `ia-core usage --issue <ID> --write` — writes `tokens` and the Custo section into the record, and the agents' `Memory:` lines into `.ia-core/memory.md`; never write these yourself.
 2. `ia-core verify --issue <ID>` — checks the record. Fix every problem it lists; if one cannot be fixed, the issue is not ready.
 
-The human reviews, runs the app and accepts; you do not. Do not commit (unless `git.commitPerTask`), push, open a PR, merge or deploy. Finish by telling the human the status and the record path, then the resume line.
+The human reviews, runs the app and accepts; you do not. Do not commit (unless `git.commitPerTask`), push, open a PR, merge or deploy. Finish by telling the human the status, the record path and any memory line, then the resume line.
 
 ## Human stops start a fresh session
 

@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EXIT, MODES, VERSION, installGitHook, isRecord, projectConfig, readJson, slash } from './project.mjs';
+import { EXIT, MEMORY_FILE, MEMORY_TEMPLATE, MODES, VERSION, installGitHook, isRecord, projectConfig, readJson, slash } from './project.mjs';
 
 export const RUNTIME_VERSION = VERSION;
 export const ADAPTERS = ['claude', 'codex', 'antigravity'] as const;
@@ -21,25 +21,18 @@ const TEMPLATES = join('templates', 'project');
 /** The project runtime, vendored so hooks, git and CI run it from the repository itself — no Core checkout, no absolute path. */
 const VENDORED_RUNTIME = { source: join('dist', 'project.mjs'), target: join('.ia-core', 'bin', 'ia-core.mjs') };
 /** What a project gets in ia-core.json for the settings added in 0.3. */
-const DEFAULT_GOVERNANCE = { enforcement: { mode: 'warn', exempt: [] as string[] }, budget: { tokensPerIssue: 0, orchestratorContext: 150_000, orchestratorTokens: 20_000_000 }, pricing: {}, components: { obsidian: true } };
-/**
- * Optional components, on by default. Obsidian: `.ia-core` is an Obsidian vault — a home note and a Bases view of the issue
- * records (their frontmatter is already the properties). Managed, so `update` keeps them current; off removes them.
- */
-const OBSIDIAN_FILES = [
-  { source: join('templates', 'obsidian', 'IA-Core.md'), target: join('.ia-core', 'IA-Core.md') },
-  { source: join('templates', 'obsidian', 'IA-Core.base'), target: join('.ia-core', 'IA-Core.base') },
-];
-/** Obsidian settings written once and then left to the person (Obsidian rewrites them): hide IA-Core's machinery from the vault. */
+const DEFAULT_GOVERNANCE = { enforcement: { mode: 'warn', exempt: [] as string[] }, budget: { tokensPerIssue: 0, orchestratorContext: 150_000, orchestratorTokens: 20_000_000 }, pricing: {}, memory: { maxNotes: 40 } };
+/** What `update` takes out of ia-core.json and .ia-core: the Obsidian component (removed in 0.10.0). */
 const OBSIDIAN_SEED = { userIgnoreFilters: ['bin/', 'updates/', 'managed-files.json', 'config.json', 'flow-limits.json'] };
-export const COMPONENTS = ['obsidian'] as const;
-export type Component = typeof COMPONENTS[number];
-/** Components switched on in ia-core.json (`components`); a missing key means the default: on. */
-export function componentsOf(root: string): Record<Component, boolean> {
-  let configured: Record<string, unknown> = {};
-  const path = join(root, 'ia-core.json');
-  if (existsSync(path)) { try { const value = readJson<{ components?: unknown }>(path).components; if (isRecord(value)) configured = value; } catch { /* unreadable: defaults */ } }
-  return Object.fromEntries(COMPONENTS.map((name) => [name, configured[name] !== false])) as Record<Component, boolean>;
+/** The `.obsidian/app.json` IA-Core seeded goes too, but only while it is untouched and alone: anything else there is the person's. */
+function removeObsidianSeed(root: string): void {
+  const dir = join(root, '.ia-core', '.obsidian');
+  const app = join(dir, 'app.json');
+  try {
+    if (!existsSync(app) || readdirSync(dir).length !== 1) return;
+    if (JSON.stringify(readJson<unknown>(app)) !== JSON.stringify(OBSIDIAN_SEED)) return;
+    rmSync(dir, { recursive: true, force: true });
+  } catch { /* unreadable: leave it */ }
 }
 
 export const TIERS = ['strong', 'medium', 'cheap'] as const;
@@ -69,6 +62,34 @@ const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
 };
 
 type ManagedFile = { source: string; target: string; adapter: Adapter };
+/** IA-Core's guide in the project root: managed since 0.10, so its tips reach existing projects (taken over with a backup). */
+const PROJECT_README = { source: join(TEMPLATES, 'README.ia-core.md'), target: 'README.ia-core.md' };
+
+/**
+ * CLAUDE.md / AGENTS.md belong to the team: IA-Core keeps only a marked block in them (at the top), rewritten by `update`.
+ * Block-level HTML comments are stripped before Claude Code loads the file, so the markers cost nothing there.
+ */
+const BLOCK_START = '<!-- ia-core:start · gerenciado pelo ia-core update; escreva o seu fora deste bloco -->';
+const BLOCK_END = '<!-- ia-core:end -->';
+const BLOCK = /<!-- ia-core:start[\s\S]*?<!-- ia-core:end -->[ \t]*(?:\r?\n)?/;
+function instructionTargets(adapters: Adapter[]): string[] { return [...new Set(adapters.map((adapter) => LAYOUT[adapter].instructions))]; }
+function instructionsBlock(target: string): string {
+  return `${BLOCK_START}\n${readFileSync(join(coreRoot(), TEMPLATES, target), 'utf8').trim()}\n${BLOCK_END}\n`;
+}
+/** Writes (or, with write false, only lists) the instruction files whose IA-Core block is missing or out of date. */
+export function mergeInstructions(root: string, adapters: Adapter[], write: boolean): string[] {
+  const changed: string[] = [];
+  for (const target of instructionTargets(adapters)) {
+    const path = join(root, target);
+    const current = existsSync(path) ? readFileSync(path, 'utf8') : null;
+    const block = instructionsBlock(target);
+    const next = current === null || !current.trim() ? block : BLOCK.test(current) ? current.replace(BLOCK, block) : `${block}\n${current}`;
+    if (next === current) continue;
+    changed.push(target);
+    if (write) writeFileSync(path, next, 'utf8');
+  }
+  return changed;
+}
 type ManifestEntry = { path: string; sha256: string };
 type Manifest = { schemaVersion?: number; coreVersion?: string; adapters?: string[]; files?: Array<ManifestEntry | string> };
 
@@ -123,12 +144,10 @@ export function managedTemplates(adapters: Adapter[], root?: string): ManagedFil
     const selected = selectedFlow(coreRoot(), root);
     if (selected.limits || (selected.problem && existsSync(join(root, FLOW_LIMITS.target)))) push({ ...FLOW_LIMITS, adapter: adapters[0] });
   }
-  // Skipped when the package does not ship the notes (an older or partial install), like the flows.
-  if (adapters.length && root && componentsOf(root).obsidian && OBSIDIAN_FILES.every((file) => existsSync(join(coreRoot(), file.source)))) for (const file of OBSIDIAN_FILES) push({ ...file, adapter: adapters[0] });
+  if (adapters.length) push({ ...PROJECT_README, adapter: adapters[0] });
   const agents = [...AGENT_NAMES, ...customAgentNames(root)];
   for (const adapter of adapters) {
     const layout = LAYOUT[adapter];
-    push({ source: join(TEMPLATES, layout.instructions), target: layout.instructions, adapter });
     for (const name of agents) push({ source: join(TEMPLATES, '.claude', 'agents', `${name}.md`), target: layout.agent(name), adapter });
     const skillRoot = join(layout.skills, 'ia-core-issue');
     for (const file of SKILL_FILES) push({ source: join(TEMPLATES, '.claude', 'skills', 'ia-core-issue', file), target: join(skillRoot, file), adapter });
@@ -193,6 +212,12 @@ function skillsSection(root: string, adapter: Adapter, skills: string[]): string
   return lines.length ? `\n\n## Skills\nWhen the task matches one of these skills, read its SKILL.md first and follow it; otherwise do not open it.\n${lines.join('\n')}` : '';
 }
 
+/** Appended to every agent's prompt (IA-Core's, overrides, studio agents; every tool): read the project memory, leave notes. */
+function memorySection(root: string): string {
+  if (projectConfig(root).memory.maxNotes <= 0) return '';
+  return `\n\n## Project memory\nIf \`${MEMORY_FILE}\` exists, read it before you start: notes earlier issues left. To leave one, add up to two lines \`Memory: <fact>\` to your run file — only a fact not visible in the code or the record that would have saved you a step (a command quirk, a convention you got wrong). Usually none; never secrets.`;
+}
+
 function agentContent(core: string, root: string, adapter: Adapter, name: string, models: Models): string {
   const override = join(root, '.ia-core', 'agents', `${name}.md`);
   const fallback = join(core, TEMPLATES, '.claude', 'agents', `${name}.md`);
@@ -206,7 +231,7 @@ function agentContent(core: string, root: string, adapter: Adapter, name: string
   const pinned = match[1].match(new RegExp(`^model-${adapter}:\\s*(\\S+)\\s*$`, 'm'))?.[1];
   const model = pinned ?? models[adapter][tier as Tier];
   const effort = match[1].match(/^effort:\s*(\w+)\s*$/m)?.[1];
-  const skills = skillsSection(root, adapter, agentSkillNames(match[1]));
+  const skills = skillsSection(root, adapter, agentSkillNames(match[1])) + memorySection(root);
   // Claude Code: 'effort' (if the override set it) passes through in the frontmatter; only the model is resolved. The skills line
   // is dropped: Claude Code's own `skills:` field would preload every skill's full text; the prompt lists them for on-demand reading.
   // `portrait:` is the Studio's (who draws the agent in the live view), never the tool's.
@@ -379,17 +404,24 @@ export function mergeAntigravityHooks(root: string, write: boolean): 'current' |
   return 'updated';
 }
 /** Per-clone and per-tool setup that is not a managed file: Claude Code hooks, the git commit hook, the local-state ignore file. */
-const LOCAL_STATE = ['bypass.json', 'updates/', '.obsidian/workspace*.json', 'runs/.live.json', 'runs/*/events.jsonl', 'runs/*/.warned.json'];
-/** Returns true when the Claude Code hooks were (re)installed — a running session only loads them at start. */
+const LOCAL_STATE = ['bypass.json', 'updates/', 'runs/.live.json', 'runs/*/events.jsonl', 'runs/*/.warned.json'];
+/**
+ * Returns true when something a running session loads only at start changed: the Claude Code hooks or the IA-Core block
+ * of CLAUDE.md / AGENTS.md. Also writes the project memory file once (it is the project's, never managed).
+ */
 function installGovernance(root: string, adapters: Adapter[]): boolean {
   // Local state: a bypass belongs to one person, and update logs and backups differ on every machine.
   const ignore = join(root, '.ia-core', '.gitignore');
-  const current = existsSync(ignore) ? readFileSync(ignore, 'utf8') : '# Local state, never versioned.\n';
+  const current = (existsSync(ignore) ? readFileSync(ignore, 'utf8') : '# Local state, never versioned.\n').replace(/^\.obsidian\/workspace\*\.json\r?\n/m, '');
   const lines = current.split(/\r?\n/).map((line) => line.trim());
   const absent = LOCAL_STATE.filter((entry) => !lines.includes(entry));
-  if (absent.length) { mkdirSync(dirname(ignore), { recursive: true }); writeFileSync(ignore, `${current.replace(/\s*$/, '')}\n${absent.join('\n')}\n`, 'utf8'); }
-  const obsidian = join(root, '.ia-core', '.obsidian', 'app.json');
-  if (componentsOf(root).obsidian && !existsSync(obsidian)) writeJson(obsidian, OBSIDIAN_SEED);
+  const next = absent.length ? `${current.replace(/\s*$/, '')}\n${absent.join('\n')}\n` : current;
+  if (!existsSync(ignore) || next !== readFileSync(ignore, 'utf8')) { mkdirSync(dirname(ignore), { recursive: true }); writeFileSync(ignore, next, 'utf8'); }
+  removeObsidianSeed(root);
+  const memory = join(root, MEMORY_FILE);
+  if (projectConfig(root).memory.maxNotes > 0 && !existsSync(memory)) { mkdirSync(dirname(memory), { recursive: true }); writeFileSync(memory, MEMORY_TEMPLATE, 'utf8'); }
+  const instructions = mergeInstructions(root, adapters, true);
+  if (instructions.length) console.log(`IA-Core instructions written in ${instructions.join(', ')} (a marked block; the rest of the file is yours)`);
   let hooksInstalled = false;
   if (adapters.includes('claude')) {
     const state = mergeClaudeSettings(root, true);
@@ -406,7 +438,7 @@ function installGovernance(root: string, adapters: Adapter[]): boolean {
   const hook = installGitHook(root);
   if (hook.status === 'installed') console.log(`Git commit-msg hook installed: ${slash(hook.file ?? '')}`);
   if (hook.status === 'foreign' || hook.status === 'hooks-path') console.error(`Git commit-msg hook not installed (${slash(hook.file ?? '')} belongs to another tool). Add this line to it: node ${VENDORED_PATH} commit-msg "$1"`);
-  return hooksInstalled;
+  return hooksInstalled || instructions.length > 0;
 }
 
 function detectCommands(root: string): Record<string, string> {
@@ -439,7 +471,6 @@ export function initializeWorkspace(targetArg = '.', adapterArg?: string): numbe
     [join(root, 'ia-core.json'), `${JSON.stringify({ name: basename(root), version: '0.1.0', coreVersion: RUNTIME_VERSION, description: 'Project running the IA-Core issue pipeline.', commands: detectCommands(root), models, api: { openapi: 'openapi.yaml' }, git: { commitPerTask: false }, flow: 'default', ...DEFAULT_GOVERNANCE }, null, 2)}\n`],
     [join(root, '.ia-core', 'config.json'), `${JSON.stringify({ coreVersion: RUNTIME_VERSION, issuesDirectory: '.ia-core/issues' }, null, 2)}\n`],
     [join(root, '.ia-core', 'issues', '.gitkeep'), ''],
-    [join(root, 'README.ia-core.md'), readFileSync(join(core, TEMPLATES, 'README.ia-core.md'), 'utf8')],
   ];
   const managed = managedTemplates(adapters, root);
   const flow = selectedFlow(core, root);
@@ -501,8 +532,11 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
   if (flow.problem) console.log(`IA-Core: WARNING — ${flow.problem}\n  The pipeline keeps the last SKILL.md generated from it until this is fixed.`);
   const templates = managedTemplates(adapters, root);
   const byTarget = new Map(templates.map((file) => [file.target, file]));
-  const managedPaths = found.files.map((file) => file.path);
-  for (const file of templates) if (!managedPaths.includes(file.target) && !existsSync(join(root, file.target))) managedPaths.push(file.target);
+  // Up to 0.9 CLAUDE.md / AGENTS.md were managed whole; they now hold a marked block (installGovernance writes it).
+  const instructionFiles = new Set(Object.values(LAYOUT).map((layout) => layout.instructions));
+  const wholeInstructions = found.files.filter((file) => instructionFiles.has(file.path));
+  const managedPaths = found.files.map((file) => file.path).filter((path) => !instructionFiles.has(path));
+  for (const file of templates) if (!managedPaths.includes(file.target) && (!existsSync(join(root, file.target)) || file.target === PROJECT_README.target)) managedPaths.push(file.target);
 
   const updateId = stamp().replace(/[:.]/g, '-');
   const backupRoot = join(root, '.ia-core', 'updates', 'backups', updateId);
@@ -514,6 +548,13 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
   };
   const changed: string[] = []; const unchanged: string[] = []; const removed: string[] = []; const backups: string[] = [];
   const records: ManifestEntry[] = [];
+  for (const entry of wholeInstructions) {
+    const path = join(root, entry.path);
+    if (!existsSync(path) || BLOCK.test(readFileSync(path, 'utf8'))) continue;
+    // The file is IA-Core's old text (edited or not): back it up and start it over as the block alone.
+    backup(entry.path); rmSync(path);
+    if (hash(readFileSync(join(backupRoot, entry.path), 'utf8')) !== entry.sha256) console.log(`IA-Core: ${entry.path} had edits; IA-Core's part is now a marked block. Your previous version is in the backup — copy your lines back outside the block.`);
+  }
   for (const relative of managedPaths) {
     const template = byTarget.get(relative);
     const destination = join(root, relative);
@@ -553,6 +594,7 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
     if (!isRecord(project.api)) project.api = { openapi: 'openapi.yaml' };
     if (!isRecord(project.git)) project.git = { commitPerTask: false };
     for (const [key, value] of Object.entries(DEFAULT_GOVERNANCE)) if (!isRecord(project[key])) project[key] = value;
+    delete project.components;
     // Settings added later inside an existing block: add the key, never change a value the project chose.
     const budget = project.budget as Record<string, unknown>;
     for (const [key, value] of Object.entries(DEFAULT_GOVERNANCE.budget)) if (budget[key] === undefined) budget[key] = value;
@@ -569,8 +611,8 @@ function applyUpdate(targetArg = '.', adapterArg?: string): { code: number; relo
   if (removed.length) console.log(`Removed (no longer shipped): ${removed.join(', ')}`);
   if (backups.length) console.log(`Previous versions saved under .ia-core/updates/backups/${updateId}/`);
   console.log('Project source, issue records and ia-core.json settings were preserved.');
-  // Files a coding-tool session never loads (the Obsidian notes) do not ask for a restart.
-  const sessionFile = (path: string): boolean => !OBSIDIAN_FILES.some((file) => slash(file.target) === path);
+  // The Obsidian notes (removed in 0.10.0) were never loaded by a coding-tool session: taking them out asks for no restart.
+  const sessionFile = (path: string): boolean => !['.ia-core/IA-Core.md', '.ia-core/IA-Core.base', PROJECT_README.target].includes(path);
   return { code: EXIT.ok, reload: changed.some(sessionFile) || removed.some(sessionFile) || hooksInstalled };
 }
 
@@ -662,7 +704,7 @@ function inspect(root: string, found: Installed): Inspection {
   const outdated: string[] = []; const modified: string[] = []; const missing: string[] = [];
   for (const entry of found.files) {
     const template = byTarget.get(entry.path);
-    if (!template) { outdated.push(`${entry.path} (no longer shipped)`); continue; }
+    if (!template) { if (!Object.values(LAYOUT).some((layout) => layout.instructions === entry.path)) outdated.push(`${entry.path} (no longer shipped)`); continue; }
     let rendered: string;
     try { rendered = renderManaged(core, root, template, models, flow); } catch { missing.push(entry.path); continue; }
     if (hash(rendered) !== entry.sha256) outdated.push(entry.path);
@@ -671,8 +713,9 @@ function inspect(root: string, found: Installed): Inspection {
     else if (hash(readFileSync(destination, 'utf8')) !== entry.sha256) modified.push(entry.path);
   }
   for (const file of templates) {
-    if (!found.files.some((entry) => entry.path === file.target) && !existsSync(join(root, file.target))) outdated.push(`${file.target} (new)`);
+    if (!found.files.some((entry) => entry.path === file.target) && (!existsSync(join(root, file.target)) || file.target === PROJECT_README.target)) outdated.push(`${file.target} (new)`);
   }
+  for (const target of mergeInstructions(root, found.adapters, false)) outdated.push(`${target} (IA-Core block missing or out of date)`);
   if (found.adapters.includes('claude')) {
     const settings = mergeClaudeSettings(root, false);
     if (settings === 'updated') outdated.push('.claude/settings.json (IA-Core hooks missing)');
@@ -774,13 +817,8 @@ export function validateManifest(targetArg = '.'): number {
         if (data.enforcement.exempt !== undefined && (!Array.isArray(data.enforcement.exempt) || data.enforcement.exempt.some((path) => typeof path !== 'string'))) errors.push('enforcement.exempt must be a list of project-relative paths');
       }
     }
-    if (data.components !== undefined) {
-      if (!isRecord(data.components)) errors.push(`components must be an object of switches (${COMPONENTS.join(', ')})`);
-      else for (const [name, value] of Object.entries(data.components)) {
-        if (!COMPONENTS.includes(name as Component)) errors.push(`components.${name}: unknown component (use ${COMPONENTS.join(', ')})`);
-        else if (typeof value !== 'boolean') errors.push(`components.${name} must be true or false`);
-      }
-    }
+    if (data.components !== undefined) errors.push('components: no longer used (the Obsidian component was removed in 0.10); run ia-core update to drop it');
+    if (data.memory !== undefined && (!isRecord(data.memory) || (data.memory.maxNotes !== undefined && !(typeof data.memory.maxNotes === 'number' && data.memory.maxNotes >= 0)))) errors.push('memory.maxNotes must be a number of notes (0 = memory off)');
     if (data.budget !== undefined && !isRecord(data.budget)) errors.push('budget must be an object');
     else if (isRecord(data.budget)) for (const [key, meaning] of [['tokensPerIssue', 'no budget'], ['orchestratorContext', 'no context warning'], ['orchestratorTokens', 'no orchestrator note']]) {
       const value = data.budget[key];

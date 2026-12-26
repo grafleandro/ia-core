@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -36,9 +37,12 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   writeFileSync(join(project, 'CLAUDE.md'), '# user-owned\n');
   const output = run(['init', project]);
   assert.match(output, /Installed IA-Core/);
-  assert.match(output, /Skipped existing file: CLAUDE.md/);
+  assert.match(output, /IA-Core instructions written in CLAUDE\.md \(a marked block; the rest of the file is yours\)/);
 
-  assert.equal(read(project, 'CLAUDE.md'), '# user-owned\n', 'pre-existing files are preserved');
+  // The team's CLAUDE.md keeps its text; IA-Core's part is a marked block at the top (HTML comments cost Claude Code nothing).
+  const instructions = read(project, 'CLAUDE.md');
+  assert.match(instructions, /^<!-- ia-core:start[^\n]*-->\n# IA-Core\n[\s\S]*\n<!-- ia-core:end -->\n\n# user-owned\n$/);
+  assert.match(instructions, /\/ia-core-issue <ID or request>/);
   const manifest = readJson(project, 'ia-core.json');
   assert.equal(manifest.coreVersion, VERSION);
   assert.deepEqual(manifest.commands, { test: 'npm test', lint: 'npm run lint', typecheck: '', build: 'npm run build' });
@@ -76,12 +80,12 @@ test('init installs the pipeline for Claude Code and detects project commands', 
   assert.equal(managed.coreVersion, VERSION);
   assert.deepEqual(managed.adapters, ['claude']);
   assert.ok(!managed.files.some((file) => file.path === 'CLAUDE.md'), 'skipped file is not managed');
-  assert.equal(managed.files.length, AGENTS.length + 4 + 2, 'runtime, CLAUDE.md, skill files, agents, Obsidian notes');
+  assert.equal(managed.files.length, AGENTS.length + 5, 'runtime, README.ia-core.md, skill files, agents');
   assert.deepEqual(Object.keys(managed), ['schemaVersion', 'coreVersion', 'adapters', 'files'], 'no timestamp: the same version gives the same file on every machine');
   assert.ok(managed.files.some((file) => file.path === '.ia-core/bin/ia-core.mjs'), 'the project runtime is vendored and managed');
   assert.equal(spawnSync(process.execPath, [join(project, '.ia-core', 'bin', 'ia-core.mjs'), 'version'], { encoding: 'utf8' }).stdout.trim(), VERSION, 'the vendored runtime runs without the Core');
   assert.deepEqual([manifest.enforcement, manifest.budget, manifest.pricing], [{ mode: 'warn', exempt: [] }, { tokensPerIssue: 0, orchestratorContext: 150000, orchestratorTokens: 20000000 }, {}]);
-  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\nruns/*/.warned.json\n');
+  assert.equal(read(project, '.ia-core', '.gitignore'), '# Local state, never versioned.\nbypass.json\nupdates/\nruns/.live.json\nruns/*/events.jsonl\nruns/*/.warned.json\n');
   assert.match(output, /Claude Code hooks installed in \.claude\/settings\.json/);
   const hooks = readJson(project, '.claude', 'settings.json').hooks;
   assert.deepEqual(Object.keys(hooks), ['SessionStart', 'PreToolUse', 'SubagentStop', 'Stop']);
@@ -90,6 +94,17 @@ test('init installs the pipeline for Claude Code and detects project commands', 
 
   run(['validate', project]);
   assert.match(run(['check', project]), /up to date/);
+
+  // The project memory: the project's file, read by every agent (one section in its prompt, every tool).
+  assert.deepEqual(manifest.memory, { maxNotes: 40 });
+  assert.match(read(project, '.ia-core', 'memory.md'), /^# Memória do projeto\n[\s\S]*## Fixas\n\n## Aprendidas\n$/);
+  for (const name of AGENTS) assert.match(read(project, '.claude', 'agents', `${name}.md`), /\n## Project memory\nIf `\.ia-core\/memory\.md` exists, read it before you start[\s\S]*`Memory: <fact>`/);
+
+  // The block is IA-Core's and the rest the team's: update rewrites only the block, and check notices a stale one.
+  writeFileSync(join(project, 'CLAUDE.md'), `${instructions.replace('# IA-Core\n', '# IA-Core antigo\n')}- use pnpm\n`);
+  assert.match(run(['check', project, '--no-update'], 3), /CLAUDE\.md \(IA-Core block missing or out of date\)/);
+  run(['update', project]);
+  assert.equal(read(project, 'CLAUDE.md'), `${instructions}- use pnpm\n`);
 
   // Fail open: on a branch that predates the vendored runtime, the hook must no-op, not crash with MODULE_NOT_FOUND.
   const guard = hooks.PreToolUse[0].hooks[0].args[1];
@@ -101,7 +116,7 @@ test('init installs the pipeline for Claude Code and detects project commands', 
 test('init --adapters antigravity installs Antigravity custom agents, sharing AGENTS.md and the skill with Codex', () => workspace((project) => {
   run(['init', project, '--adapters', 'antigravity']);
   assert.ok(!existsSync(join(project, '.claude')) && !existsSync(join(project, '.codex')) && !existsSync(join(project, 'CLAUDE.md')));
-  assert.match(read(project, 'AGENTS.md'), /\.agents\/agents\/ia-\*\.md/);
+  assert.match(read(project, 'AGENTS.md'), /^<!-- ia-core:start[\s\S]*\.agents\/skills\/ia-core-issue\/SKILL\.md[\s\S]*subagent mechanism[\s\S]*<!-- ia-core:end -->\n$/);
   assert.match(read(project, '.agents', 'skills', 'ia-core-issue', 'SKILL.md'), /^name: ia-core-issue$/m);
   const architect = read(project, '.agents', 'agents', 'ia-architect.md');
   assert.match(architect, /^---\nname: ia-architect\ndescription: .+\ntools:\n  - view_file\n  - grep_search\n  - find_by_name\n  - list_dir\n  - write_to_file\nsubagent: true\nmainAgent: false\nmodel: pro\n---\n\nYou are/);
@@ -131,7 +146,7 @@ test('init --adapters antigravity installs Antigravity custom agents, sharing AG
   run(['update', project, '--adapters', 'codex']);
   const managed = readJson(project, '.ia-core', 'managed-files.json');
   assert.deepEqual(managed.adapters, ['antigravity', 'codex']);
-  assert.equal(managed.files.length, 1 + 1 + 3 + AGENTS.length * 2 + 2, 'runtime, AGENTS.md, skill files, agents of both tools, Obsidian notes');
+  assert.equal(managed.files.length, 1 + 1 + 3 + AGENTS.length * 2, 'runtime, README.ia-core.md, skill files, agents of both tools');
   assert.match(run(['init', join(project, '..', 'all-adapters'), '--adapters', 'all']), /adapters: claude, codex, antigravity/);
 }));
 
@@ -140,7 +155,8 @@ test('init --adapters codex installs Codex custom agents with tiered models, cre
   assert.match(run(['init', project, '--adapters', 'codex']), /Created project directory/);
   assert.ok(!existsSync(join(project, 'CLAUDE.md')));
   assert.ok(!existsSync(join(project, '.claude')));
-  assert.match(read(project, 'AGENTS.md'), /\.codex\/agents/);
+  assert.match(read(project, 'AGENTS.md'), /subagent mechanism/);
+  assert.match(read(project, '.codex', 'agents', 'ia_tester.toml'), /## Project memory/);
   const architect = read(project, '.codex', 'agents', 'ia_architect.toml');
   assert.match(architect, /^name = "ia_architect"$/m);
   assert.match(architect, /^description = "/m);
@@ -154,6 +170,36 @@ test('init --adapters codex installs Codex custom agents with tiered models, cre
   assert.ok(!existsSync(join(project, '.claude', 'settings.json')), 'Claude Code hooks are only installed with the claude adapter');
   run(['init', project, '--adapters', 'opencode'], 1);
   run(['init', project, '--adapters', 'bogus'], 1);
+}));
+
+test('update turns a 0.9 whole-file CLAUDE.md into the marked block and takes over README.ia-core.md', () => workspace((project) => {
+  mkdirSync(project);
+  run(['init', project]);
+  const manifestPath = join(project, '.ia-core', 'managed-files.json');
+  const manifest = readJson(manifestPath);
+  // What 0.9 left: CLAUDE.md managed whole (here with a line the team added), README.ia-core.md written once and not managed.
+  const old = '# IA-Core\n\nOld IA-Core text.\n';
+  writeFileSync(join(project, 'CLAUDE.md'), `${old}- our rule\n`);
+  manifest.files.push({ path: 'CLAUDE.md', sha256: createHash('sha256').update(old).digest('hex') });
+  manifest.files = manifest.files.filter((file) => file.path !== 'README.ia-core.md');
+  manifest.coreVersion = '0.9.0';
+  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  writeFileSync(join(project, 'README.ia-core.md'), '# old guide\n');
+
+  const check = run(['check', project, '--no-update'], 3);
+  assert.match(check, /CLAUDE\.md \(IA-Core block missing or out of date\)/);
+  assert.match(check, /README\.ia-core\.md \(new\)/);
+  assert.doesNotMatch(check, /CLAUDE\.md \(no longer shipped\)/);
+  const update = run(['update', project]);
+  assert.match(update, /CLAUDE\.md had edits/);
+  assert.match(read(project, 'CLAUDE.md'), /^<!-- ia-core:start[\s\S]*<!-- ia-core:end -->\n$/, 'the block alone; the edits are in the backup');
+  const backups = join(project, '.ia-core', 'updates', 'backups', update.match(/backups\/([^/]+)\//)[1]);
+  assert.equal(read(backups, 'CLAUDE.md'), `${old}- our rule\n`);
+  assert.equal(read(backups, 'README.ia-core.md'), '# old guide\n');
+  assert.equal(read(project, 'README.ia-core.md'), read('templates', 'project', 'README.ia-core.md'));
+  const after = readJson(manifestPath).files.map((file) => file.path);
+  assert.ok(after.includes('README.ia-core.md') && !after.includes('CLAUDE.md'));
+  assert.match(run(['check', project]), /up to date/);
 }));
 
 test('check reports outdated installs and update migrates them with backups', () => workspace((project) => {
@@ -419,7 +465,7 @@ test('check updates an outdated project by itself, asks for a restart, and never
   const output = run(['check', project], 6);
   assert.match(output, /outdated \(installed 0\.1\.0[\s\S]*updating this project\.[\s\S]*Updated IA-Core 0\.1\.0 -> [\s\S]*up to date[\s\S]*Restart the session/);
   assert.deepEqual(readJson(project, '.ia-core', 'config.json'), { coreVersion: VERSION, issuesDirectory: '.ia-core/issues' }, 'the old checkout path is dropped');
-  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\n.obsidian/workspace*.json\nruns/.live.json\nruns/*/events.jsonl\nruns/*/.warned.json\n', 'update logs and backups stay on the machine');
+  assert.equal(read(project, '.ia-core', '.gitignore'), 'bypass.json\nupdates/\nruns/.live.json\nruns/*/events.jsonl\nruns/*/.warned.json\n', 'update logs and backups stay on the machine');
   assert.match(run(['check', project]), /^IA-Core: up to date/, 'the next run goes straight on');
 
   // Two developers updating to the same version must not produce a git conflict.
